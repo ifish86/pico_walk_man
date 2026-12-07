@@ -11,8 +11,25 @@
  * MMC) instead of 0x06 (SCSI transparent), and TinyUSB's msch_open() accepts
  * only 0x06 + protocol 0x50. A drive that trips that check never reaches
  * tuh_msc_mount_cb(), so a probe built on the MSC driver would print nothing
- * at all and tell us nothing about why. Walking the descriptors ourselves
- * answers the question whether or not the class driver likes the device.
+ * at all and tell us nothing about why.
+ *
+ * IMPORTANT -- why the callbacks only enqueue events:
+ *
+ * tuh_descriptor_get_*_sync() pumps the USB stack internally while it waits.
+ * So any TinyUSB callback invoked from inside one of those calls runs
+ * *reentrantly*, nested inside whatever callback is already executing. With
+ * CFG_TUH_MSC enabled that happens on every mount: the MSC driver finishes
+ * its INQUIRY / TEST UNIT READY / READ CAPACITY chain while tuh_mount_cb() is
+ * still blocked fetching string descriptors, so tuh_msc_mount_cb() fires in
+ * the middle of it. That scrambles the console output and, worse, lets state
+ * writes land out of order -- an earlier version of this file re-armed a
+ * "mount timed out" timer *after* the mount had already been reported,
+ * producing a spurious warning about a drive that had mounted perfectly.
+ *
+ * So: callbacks do nothing but push an event. All printing and every blocking
+ * descriptor fetch happens in the main loop, which drains one event to
+ * completion before starting the next. Reentrant callbacks can still fire
+ * during a drain, but all they do is enqueue, so ordering holds.
  *
  * Console is UART0 via the debug probe; there is no USB serial because the
  * native USB port is the host port.
@@ -24,10 +41,12 @@
 #include "pico/stdlib.h"
 #include "hardware/clocks.h"
 #include "hardware/gpio.h"
+#include "hardware/sync.h"
 
 #include "tusb.h"
 
 #include "board_init.h"
+#include "cd_msf.h"
 
 #define LANGUAGE_ID 0x0409 /* en-US */
 
@@ -36,10 +55,64 @@
  * READ CAPACITY chain legitimately fails with no disc or an audio CD. */
 #define MSC_MOUNT_GRACE_MS 5000
 
-static uint8_t  pending_daddr;      /* enumerated, MSC not mounted yet; 0 = none */
+/* --- Event queue: pushed by TinyUSB callbacks, drained by the main loop --- */
+
+typedef enum {
+    EV_ATTACH,
+    EV_DETACH,
+    EV_MSC_MOUNT,
+    EV_MSC_UMOUNT,
+    EV_INQUIRY_OK,
+    EV_INQUIRY_FAIL
+} ev_type_t;
+
+typedef struct {
+    ev_type_t type;
+    uint8_t   daddr;
+    uint8_t   detail; /* CSW status for EV_INQUIRY_FAIL */
+} probe_event_t;
+
+#define EV_Q_LEN 16
+static probe_event_t   ev_q[EV_Q_LEN];
+static volatile uint8_t ev_head;
+static volatile uint8_t ev_tail;
+
+/* Pushed from callbacks, which may be nested inside a drain. Single producer,
+ * single consumer, both on core 0; the barrier is about that nesting, not SMP. */
+static void ev_push(ev_type_t type, uint8_t daddr, uint8_t detail) {
+    uint8_t next = (uint8_t)((ev_head + 1u) % EV_Q_LEN);
+    if (next == ev_tail) {
+        return; /* full: drop rather than block inside a callback */
+    }
+    ev_q[ev_head].type = type;
+    ev_q[ev_head].daddr = daddr;
+    ev_q[ev_head].detail = detail;
+    __dmb();
+    ev_head = next;
+}
+
+static bool ev_pop(probe_event_t *out) {
+    if (ev_tail == ev_head) {
+        return false;
+    }
+    *out = ev_q[ev_tail];
+    __dmb();
+    ev_tail = (uint8_t)((ev_tail + 1u) % EV_Q_LEN);
+    return true;
+}
+
+/* --- Probe state, owned by the main loop --- */
+
+static uint8_t  pending_daddr;    /* enumerated, MSC not mounted yet; 0 = none */
 static uint32_t pending_since_ms;
 static bool     pending_reported;
-static uint8_t  msc_daddr;          /* 0 = nothing mounted */
+static uint8_t  msc_daddr;        /* 0 = nothing mounted */
+
+/* The INQUIRY response is filled by the USB controller, so it must outlive
+ * the call and be aligned. One drive at a time is all this probe expects. */
+static CFG_TUH_MEM_ALIGN scsi_inquiry_resp_t inquiry_resp;
+
+/* --- Formatting helpers --- */
 
 /* A string descriptor is bLength, bDescriptorType, then UTF-16LE characters.
  * Drives use plain ASCII in practice, so take the low byte of each unit and
@@ -103,11 +176,11 @@ static const char *msc_protocol_name(uint8_t proto) {
 
 static const char *xfer_name(uint8_t xfer) {
     switch (xfer) {
-        case TUSB_XFER_CONTROL:   return "control";
+        case TUSB_XFER_CONTROL:     return "control";
         case TUSB_XFER_ISOCHRONOUS: return "iso";
-        case TUSB_XFER_BULK:      return "bulk";
-        case TUSB_XFER_INTERRUPT: return "interrupt";
-        default:                  return "?";
+        case TUSB_XFER_BULK:        return "bulk";
+        case TUSB_XFER_INTERRUPT:   return "interrupt";
+        default:                    return "?";
     }
 }
 
@@ -120,8 +193,10 @@ static const char *peripheral_type_name(uint8_t t) {
     }
 }
 
-/* Walk the configuration descriptor and report every interface, flagging
- * whether TinyUSB's MSC driver will take it. */
+static bool inquiry_complete_cb(uint8_t daddr, tuh_msc_complete_data_t const *cb_data);
+
+/* --- Reporting, all called from the main loop only --- */
+
 static void report_interfaces(uint8_t daddr) {
     static uint8_t cfg_buf[CFG_TUH_ENUMERATION_BUFSIZE];
 
@@ -139,8 +214,13 @@ static void report_interfaces(uint8_t daddr) {
         total = sizeof(cfg_buf);
     }
 
-    printf("  configuration   : %u interface(s), %u mA max\n",
-           cfg->bNumInterfaces, cfg->bMaxPower * 2u);
+    /* bMaxPower is in 2 mA units. A self-powered drive typically declares
+     * almost nothing here, which is a useful hint about the VBUS risk in
+     * proposal section 9. */
+    printf("  configuration   : %u interface(s), %s, declares %u mA\n",
+           cfg->bNumInterfaces,
+           (cfg->bmAttributes & 0x40u) ? "self-powered" : "bus-powered",
+           cfg->bMaxPower * 2u);
 
     bool any_bot_scsi = false;
     bool any_mass_storage = false;
@@ -156,7 +236,7 @@ static void report_interfaces(uint8_t daddr) {
         }
         if (type == TUSB_DESC_INTERFACE && p + sizeof(tusb_desc_interface_t) <= end) {
             const tusb_desc_interface_t *itf = (const tusb_desc_interface_t *)p;
-            printf("  itf %u alt %u    : class 0x%02x subclass 0x%02x protocol 0x%02x,"
+            printf("  itf %u alt %u     : class 0x%02x subclass 0x%02x protocol 0x%02x,"
                    " %u endpoint(s)\n",
                    itf->bInterfaceNumber, itf->bAlternateSetting,
                    itf->bInterfaceClass, itf->bInterfaceSubClass,
@@ -181,7 +261,6 @@ static void report_interfaces(uint8_t daddr) {
         p += len;
     }
 
-    printf("\n");
     if (any_bot_scsi) {
         printf("  => TinyUSB's MSC host driver will accept this device.\n");
     } else if (any_mass_storage) {
@@ -195,7 +274,7 @@ static void report_interfaces(uint8_t daddr) {
     }
 }
 
-void tuh_mount_cb(uint8_t daddr) {
+static void report_device(uint8_t daddr) {
     printf("\n-- device %u attached ----------------------------------------\n", daddr);
     printf("  speed           : %s\n", speed_name(tuh_speed_get(daddr)));
 
@@ -237,73 +316,99 @@ void tuh_mount_cb(uint8_t daddr) {
     }
 
     report_interfaces(daddr);
-
-    pending_daddr = daddr;
-    pending_since_ms = to_ms_since_boot(get_absolute_time());
-    pending_reported = false;
 }
 
-void tuh_umount_cb(uint8_t daddr) {
-    printf("\n-- device %u removed -----------------------------------------\n", daddr);
-    if (pending_daddr == daddr) {
-        pending_daddr = 0;
-    }
-    if (msc_daddr == daddr) {
-        msc_daddr = 0;
-    }
-}
-
-static bool inquiry_complete_cb(uint8_t daddr, tuh_msc_complete_data_t const *cb_data) {
-    const scsi_inquiry_resp_t *resp = (const scsi_inquiry_resp_t *)cb_data->scsi_data;
-
-    if (cb_data->csw->status != MSC_CSW_STATUS_PASSED) {
-        printf("  INQUIRY failed (CSW status %u)\n", cb_data->csw->status);
-        return false;
-    }
-
-    char field[20];
-    scsi_field_to_ascii(resp->vendor_id, sizeof(resp->vendor_id), field, sizeof(field));
-    printf("  INQUIRY vendor  : %s\n", field);
-    scsi_field_to_ascii(resp->product_id, sizeof(resp->product_id), field, sizeof(field));
-    printf("  INQUIRY product : %s\n", field);
-    scsi_field_to_ascii(resp->product_rev, sizeof(resp->product_rev), field, sizeof(field));
-    printf("  INQUIRY revision: %s\n", field);
-    printf("  peripheral type : 0x%02x (%s)\n",
-           resp->peripheral_device_type,
-           peripheral_type_name(resp->peripheral_device_type));
-    printf("  removable       : %s\n", resp->is_removable ? "yes" : "no");
-    printf("\n  M1 COMPLETE for device %u -- record the VID/PID in"
-           " docs/progress.md\n", daddr);
-    return true;
-}
-
-void tuh_msc_mount_cb(uint8_t daddr) {
+static void report_msc_mount(uint8_t daddr) {
     printf("\n-- MSC mounted (device %u) -----------------------------------\n", daddr);
-    msc_daddr = daddr;
-    pending_daddr = 0;
 
-    uint8_t maxlun = tuh_msc_get_maxlun(daddr);
-    printf("  max LUN         : %u\n", maxlun);
-    uint32_t blocks = tuh_msc_get_block_count(daddr, 0);
-    uint32_t bsize = tuh_msc_get_block_size(daddr, 0);
-    printf("  READ CAPACITY   : %lu blocks of %lu bytes\n",
-           (unsigned long)blocks, (unsigned long)bsize);
-    if (blocks == 0) {
-        printf("                    (zero blocks is normal with no disc, or with\n"
-               "                     an audio CD that has no data track)\n");
+    /* TinyUSB stores a LUN *count* here: msch_open() sets
+     * max_lun = GET_MAX_LUN response + 1, and 1 on STALL. */
+    uint8_t luns = tuh_msc_get_maxlun(daddr);
+    printf("  LUN count       : %u\n", luns);
+
+    for (uint8_t lun = 0; lun < luns; lun++) {
+        uint32_t blocks = tuh_msc_get_block_count(daddr, lun);
+        uint32_t bsize = tuh_msc_get_block_size(daddr, lun);
+        printf("  LUN %u capacity  : %lu blocks of %lu bytes",
+               lun, (unsigned long)blocks, (unsigned long)bsize);
+        if (blocks && bsize) {
+            printf(" (%lu MiB)",
+                   (unsigned long)(((uint64_t)blocks * bsize) / (1024u * 1024u)));
+        }
+        printf("\n");
+
+        if (blocks == 0) {
+            printf("                    zero blocks: normal with no disc, or with an\n"
+                   "                    audio CD that has no data track\n");
+        } else {
+            /* On a CD one logical block is one sector, so the block count
+             * doubles as a running time. An album-length figure here is a
+             * strong hint that READ TOC at M2 will find audio tracks. */
+            char mmss[8];
+            cd_format_mmss(blocks, mmss, sizeof(mmss));
+            printf("                    %s of running time if this is a CD\n", mmss);
+        }
+        if (lun > 0) {
+            printf("                    (TinyUSB only probes LUN 0 -- 'TODO multiple\n"
+                   "                     LUN support' in msc_host.c -- so a non-zero\n"
+                   "                     LUN reads as empty here even if it is not)\n");
+        }
     }
 
-    static CFG_TUH_MEM_ALIGN scsi_inquiry_resp_t inquiry;
-    if (!tuh_msc_inquiry(daddr, 0, &inquiry, inquiry_complete_cb, 0)) {
+    if (!tuh_msc_inquiry(daddr, 0, &inquiry_resp, inquiry_complete_cb, 0)) {
         printf("  (could not queue INQUIRY)\n");
     }
 }
 
+static void report_inquiry(uint8_t daddr) {
+    char field[20];
+    scsi_field_to_ascii(inquiry_resp.vendor_id, sizeof(inquiry_resp.vendor_id),
+                        field, sizeof(field));
+    printf("  INQUIRY vendor  : %s\n", field);
+    scsi_field_to_ascii(inquiry_resp.product_id, sizeof(inquiry_resp.product_id),
+                        field, sizeof(field));
+    printf("  INQUIRY product : %s\n", field);
+    scsi_field_to_ascii(inquiry_resp.product_rev, sizeof(inquiry_resp.product_rev),
+                        field, sizeof(field));
+    printf("  INQUIRY revision: %s\n", field);
+    printf("  peripheral type : 0x%02x (%s)\n",
+           inquiry_resp.peripheral_device_type,
+           peripheral_type_name(inquiry_resp.peripheral_device_type));
+    printf("  removable       : %s\n", inquiry_resp.is_removable ? "yes" : "no");
+    printf("\n  M1 COMPLETE for device %u -- record the VID/PID and these\n"
+           "  INQUIRY strings in docs/progress.md\n", daddr);
+}
+
+/* --- TinyUSB callbacks: enqueue only, never print, never block --- */
+
+void tuh_mount_cb(uint8_t daddr) {
+    ev_push(EV_ATTACH, daddr, 0);
+}
+
+void tuh_umount_cb(uint8_t daddr) {
+    ev_push(EV_DETACH, daddr, 0);
+}
+
+void tuh_msc_mount_cb(uint8_t daddr) {
+    ev_push(EV_MSC_MOUNT, daddr, 0);
+}
+
 void tuh_msc_umount_cb(uint8_t daddr) {
-    printf("\n-- MSC unmounted (device %u) ---------------------------------\n", daddr);
-    if (msc_daddr == daddr) {
-        msc_daddr = 0;
+    ev_push(EV_MSC_UMOUNT, daddr, 0);
+}
+
+/* Completion callback for our INQUIRY. Must be passed explicitly: TinyUSB has
+ * no global fallback hook -- msc_host.c guards the call with
+ * `if (p_msc->complete_cb)`, so a NULL callback reports nothing at all.
+ * Enqueue-only, because this can fire from inside a _sync call just like the
+ * mount callbacks. */
+static bool inquiry_complete_cb(uint8_t daddr, tuh_msc_complete_data_t const *cb_data) {
+    if (cb_data->csw->status == MSC_CSW_STATUS_PASSED) {
+        ev_push(EV_INQUIRY_OK, daddr, 0);
+    } else {
+        ev_push(EV_INQUIRY_FAIL, daddr, cb_data->csw->status);
     }
+    return true;
 }
 
 int main(void) {
@@ -331,10 +436,6 @@ int main(void) {
     sleep_ms(10); /* let the mux settle before the stack drives the bus */
     printf("USB mux        : GPIO%d driven %s = USB-A host port (J2)\n",
            PICO_USB_MUX, PICO_USB_MUX_HOST_LEVEL ? "high" : "low");
-    printf("VBUS           : always on, behind a Schottky (~4.6 V), no current\n");
-    printf("                 limit. A bus-powered drive may brown out on\n");
-    printf("                 spin-up; try a powered hub before suspecting\n");
-    printf("                 firmware (proposal section 9).\n");
 
     if (!tuh_init(0)) {
         printf("\nFATAL: tuh_init() failed.\n");
@@ -347,6 +448,55 @@ int main(void) {
     uint32_t last_beat = 0;
     for (;;) {
         tuh_task();
+
+        /* All printing happens here, one event at a time, so nested callbacks
+         * fired from inside a blocking descriptor fetch cannot interleave. */
+        probe_event_t ev;
+        while (ev_pop(&ev)) {
+            switch (ev.type) {
+                case EV_ATTACH:
+                    report_device(ev.daddr);
+                    pending_daddr = ev.daddr;
+                    pending_since_ms = to_ms_since_boot(get_absolute_time());
+                    pending_reported = false;
+                    break;
+
+                case EV_DETACH:
+                    printf("\n-- device %u removed ------------------------------------\n",
+                           ev.daddr);
+                    if (pending_daddr == ev.daddr) {
+                        pending_daddr = 0;
+                    }
+                    if (msc_daddr == ev.daddr) {
+                        msc_daddr = 0;
+                    }
+                    break;
+
+                case EV_MSC_MOUNT:
+                    report_msc_mount(ev.daddr);
+                    msc_daddr = ev.daddr;
+                    if (pending_daddr == ev.daddr) {
+                        pending_daddr = 0; /* mounted, so the timer is moot */
+                    }
+                    break;
+
+                case EV_MSC_UMOUNT:
+                    printf("\n-- MSC unmounted (device %u) ----------------------------\n",
+                           ev.daddr);
+                    if (msc_daddr == ev.daddr) {
+                        msc_daddr = 0;
+                    }
+                    break;
+
+                case EV_INQUIRY_OK:
+                    report_inquiry(ev.daddr);
+                    break;
+
+                case EV_INQUIRY_FAIL:
+                    printf("  INQUIRY failed (CSW status %u)\n", ev.detail);
+                    break;
+            }
+        }
 
         uint32_t now = to_ms_since_boot(get_absolute_time());
 

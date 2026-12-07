@@ -155,7 +155,7 @@ only converts bytes in memory; nothing yet carries its output to a pin.
 
 ## M1 -- USB host enumeration
 
-Status: **builds clean; hardware run pending.**
+Status: **acceptance criteria met on hardware. Two output-ordering bugs found and fixed; re-run to confirm the clean ordering.**
 
 ### What exists
 
@@ -227,3 +227,92 @@ What the possible outcomes mean:
 - **Nothing at all on plug-in** -- suspect VBUS before firmware. Section 9:
   the USB-A rail sits behind a Schottky at about 4.6 V with no current limit,
   and a bus-powered drive can draw around 1 A at spin-up. Try a powered hub.
+
+### The test drive (section 11 asked for this recorded)
+
+| | |
+|---|---|
+| VID:PID | **0x13fd:0x0940** |
+| bcdUSB / bcdDevice | 0200 / 0107 |
+| USB manufacturer / product | `Generic` / `External` |
+| USB serial | `3248433031354B4A30303030` |
+| INQUIRY vendor / product / rev | **`ASUS` / `SBC-06D2X-U` / `D201`** |
+| Peripheral type | 0x05 (CD/DVD), removable |
+| Speed | full, 12 Mbit/s |
+| Interface | class 0x08, **subclass 0x06, protocol 0x50**, 2 bulk endpoints of 64 bytes (ep 0x81 in, 0x02 out) |
+| LUN count | 1 |
+| READ CAPACITY (LUN 0) | 215435 blocks of 2048 bytes = 420 MiB |
+
+### The section 6 risk does not apply to this drive
+
+It reports **subclass 0x06 / protocol 0x50**, which is exactly what
+`msch_open()` demands, and it mounted. **No TinyUSB patch is needed.** Keep
+the descriptor-walking report anyway: it is what proved this, and a different
+drive may still report subclass 0x02.
+
+READ CAPACITY also succeeded, which the proposal did not count on. 215435
+sectors is 47:52 of running time if this is a CD, so either a ~420 MB data
+disc or an album-length audio CD was in the tray. The two cannot be told
+apart from a capacity figure; READ TOC at M2 settles it from the control
+nibble of each track.
+
+Two notes carried into M2 and M3:
+
+- Endpoints are 64 bytes, the full-speed maximum, so the bandwidth estimate in
+  the M0 notes holds: bulk tops out near 1.216 MB/s and realistically lands
+  600-900 kB/s. Still target 2x.
+- The configuration descriptor declares only 2 mA. That is a common fiction
+  from bus-powered optical drives, so do **not** read it as proof the drive is
+  self-powered. It enumerated and mounted without trouble, which shows VBUS
+  holds at idle; spin-up under READ CD at M3 is the real test of the
+  unlimited 4.6 V rail from section 9.
+
+### Two bugs in the M1 firmware, found by reading its own output
+
+The acceptance data was all correct, but it arrived scrambled: the `MSC
+mounted` block printed *before* the `device attached` block, and the INQUIRY
+lines landed in the middle of the device block, between `manufacturer` and
+`product`. A spurious `MSC did not mount within 5 s` warning then appeared
+about a drive that had mounted several seconds earlier.
+
+One root cause for both. **`tuh_descriptor_get_*_sync()` pumps the USB stack
+while it waits**, so any callback that becomes ready during the wait runs
+*reentrantly*, nested inside the callback already executing. With
+`CFG_TUH_MSC` enabled that happens on every mount: the MSC driver completes
+its own INQUIRY / TEST UNIT READY / READ CAPACITY chain while `tuh_mount_cb()`
+is still blocked fetching string descriptors, so `tuh_msc_mount_cb()` fires
+mid-way through it.
+
+The scrambled output was the visible half. The ordering bug was the real one:
+the nested `tuh_msc_mount_cb()` set `pending_daddr = 0`, and then the
+outer `tuh_mount_cb()` ran to completion and set `pending_daddr = daddr`,
+re-arming a timer that the mount should have cancelled. State writes from the
+outer callback landed *after* the inner callback's, which is exactly the
+hazard reentrancy creates.
+
+The fix is structural, not a patch: **TinyUSB callbacks now do nothing but
+push an event onto a queue.** All printing and every blocking descriptor fetch
+happens in the main loop, which drains one event to completion before starting
+the next. Reentrant callbacks still fire during a drain, but all they can do is
+enqueue, so both ordering and output stay correct. This is also the shape the
+M5 player state machine wants, so it is not throwaway scaffolding.
+
+Two smaller fixes went in alongside:
+
+- `tuh_msc_get_maxlun()` returns a LUN **count**, not a highest index --
+  `msch_open()` sets `max_lun = GET_MAX_LUN response + 1`, and 1 on STALL. The
+  label said "max LUN", which made a single-LUN drive look like it had two.
+  Now reported as "LUN count", and capacity is printed per LUN, noting that
+  TinyUSB only probes LUN 0 ("TODO multiple LUN support" in `msc_host.c`).
+- A latent bug caught while rewriting, never shipped: TinyUSB has **no global
+  `tuh_msc_complete_cb` hook**. `msc_host.c` guards the call with
+  `if (p_msc->complete_cb)`, so passing NULL silently reports nothing at all.
+  The completion callback must always be passed explicitly.
+
+### What a human needs to do next
+
+Re-flash `rp2350_media_dev/build/usb_enum.uf2` and plug the drive in again.
+Expect the same data, but in order: `device N attached` complete with its
+interface table and verdict, *then* `MSC mounted` with the capacity lines,
+*then* the INQUIRY block and `M1 COMPLETE`. No `MSC did not mount` warning
+should appear at all. If the ordering is clean, M1 is closed.

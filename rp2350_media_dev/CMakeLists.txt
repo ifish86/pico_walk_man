@@ -50,6 +50,7 @@ pico_add_extra_outputs(psram_test)
 add_executable(usb_enum
     src/usb_enum.c
     src/board_init.c
+    src/cd_msf.c   # pure: turns a block count into mm:ss for the capacity line
 )
 
 # src/ also holds tusb_config.h, which TinyUSB includes by name.
