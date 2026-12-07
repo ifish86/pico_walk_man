@@ -38,6 +38,11 @@
     ((uint32_t)((uint64_t)MEDIA_SYS_CLOCK_HZ * 1000u \
                 / (MEDIA_I2S_CLKDIV * MEDIA_I2S_PIO_CYCLES_PER_FRAME)))
 
+/* The same rate in whole hertz, rounded. For turning frame counts into
+ * seconds and for seeding a tone generator; the millihertz figure is the one
+ * to quote, this one is for arithmetic that would overflow otherwise. */
+#define MEDIA_I2S_FS_HZ ((MEDIA_I2S_FS_MILLIHZ + 500u) / 1000u)
+
 /* Frames per half buffer: one CD sector. */
 #define MEDIA_I2S_HALF_FRAMES CD_FRAMES_PER_SECTOR
 #define MEDIA_I2S_HALF_WORDS  CD_WORDS_PER_SECTOR

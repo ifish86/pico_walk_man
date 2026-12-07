@@ -116,6 +116,7 @@ set(CD_PURE_SOURCES
     src/cd_crc32.c
     src/cd_read.c
     src/cd_tone.c
+    src/cd_player.c
 )
 
 # ---- M0: PSRAM fill / verify / throughput -------------------------------
@@ -234,10 +235,41 @@ target_link_libraries(i2s_test
 target_compile_options(i2s_test PRIVATE -Wall -Wextra)
 pico_add_extra_outputs(i2s_test)
 
+# ---- M5: playback --------------------------------------------------------
+# The first target that runs both halves at once: core 0 reads the drive and
+# fills the ring, core 1 drains it through I2S.
+add_executable(play
+    src/play.c
+    src/disc.c
+    src/board_init.c
+    src/cd_ring.c
+    src/i2s.c
+    ${CD_PURE_SOURCES}
+)
+
+pico_generate_pio_header(play ${CMAKE_CURRENT_LIST_DIR}/src/i2s.pio)
+
+# src/ also holds tusb_config.h, which TinyUSB includes by name.
+target_include_directories(play PRIVATE src)
+
+target_link_libraries(play
+    pico_stdlib
+    pico_multicore
+    tinyusb_host
+    hardware_pio
+    hardware_dma
+    hardware_psram
+    hardware_clocks
+    hardware_xip_cache
+)
+
+target_compile_options(play PRIVATE -Wall -Wextra)
+pico_add_extra_outputs(play)
+
 # ---- stdio: UART0 to the debug probe for every target -------------------
 # No USB serial anywhere: the native USB port is the host port
 # (docs/project_proposal.md section 9).
-foreach(TGT psram_test usb_enum toc_read sector_read i2s_test)
+foreach(TGT psram_test usb_enum toc_read sector_read i2s_test play)
     pico_enable_stdio_uart(${TGT} 1)
     pico_enable_stdio_usb(${TGT} 0)
 endforeach()

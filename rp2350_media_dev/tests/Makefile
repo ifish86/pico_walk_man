@@ -5,9 +5,9 @@ CFLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -I../src
 LDLIBS := -lm
 PURE := ../src/cd_ring_math.c ../src/cd_audio.c ../src/cd_msf.c \
         ../src/cd_cdb.c ../src/cd_toc.c ../src/cd_sense.c ../src/cd_crc32.c ../src/cd_read.c \
-        ../src/cd_tone.c
+        ../src/cd_tone.c ../src/cd_player.c
 TESTS := test_cd_ring_math test_cd_audio test_cd_msf test_cd_cdb test_cd_toc test_cd_sense test_cd_crc32 test_cd_read \
-         test_cd_tone
+         test_cd_tone test_cd_player
 
 .PHONY: all run clean
 all: run

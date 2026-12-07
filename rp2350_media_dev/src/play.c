@@ -1,0 +1,866 @@
+/*
+ * M5 -- playback.
+ *
+ * Acceptance (docs/project_proposal.md section 8): a disc plays from the ring
+ * buffer through I2S with no audible glitches, and play, pause, stop, next and
+ * previous work from the UART console.
+ *
+ * ---------------------------------------------------------------------------
+ * The shape of it
+ * ---------------------------------------------------------------------------
+ *
+ * This is the first milestone where both halves run at once, so the core split
+ * from section 5 finally matters:
+ *
+ *   core 0   USB host, SCSI commands, ring producer, console
+ *   core 1   I2S consumer: media_i2s_task() -> ring_fill() -> cd_ring_pop_i2s()
+ *
+ * Everything new is in the seam between them. The ring is single-producer,
+ * single-consumer and lock-free (cd_ring.c), so steady-state playback needs no
+ * synchronisation at all -- core 0 only writes `head`, core 1 only writes
+ * `tail`. The two places that are not steady state are the ones to read
+ * carefully:
+ *
+ *  - cd_ring_reset() writes both indices, so it is only safe when the consumer
+ *    is not in a pop. audio_quiet() below is that handshake.
+ *  - starting playback with an empty ring would starve instantly, so a span
+ *    pre-rolls PREROLL_SECTORS before the consumer is allowed to pop.
+ *
+ * Playback is a *span*, not a track: audio tracks are contiguous on the disc,
+ * so playing from track 3 is one unbroken read to the end of the audio. Track
+ * boundaries exist only in the TOC, which is why the transitions are gapless
+ * without any boundary handling -- there is nothing to do, so nothing can
+ * glitch. cd_player.c owns that arithmetic and is host-tested.
+ *
+ * Position comes from the *consumer*, not the producer: the producer runs up
+ * to 46 seconds ahead, so its cursor is not what you are hearing.
+ * cd_ring_pop_i2s() counts sectors, every span starts with a ring reset, so
+ * the sector now playing is span_start + popped.
+ *
+ * ---------------------------------------------------------------------------
+ * What this milestone deliberately does not do
+ * ---------------------------------------------------------------------------
+ *
+ * The drive is read whenever the ring has room, which fills the buffer and
+ * then naturally idles, but there is no watermark hysteresis and no explicit
+ * spin-down -- that is M6, along with keeping the buffer across a track skip.
+ * `next` and `prev` here restart the span, discarding what was buffered, so a
+ * skip costs a re-seek and a fresh pre-roll.
+ *
+ * Console is UART0 via the debug probe (the native USB port is the host port).
+ */
+
+#include <stdio.h>
+#include <string.h>
+
+#include "pico/multicore.h"
+#include "pico/stdlib.h"
+#include "hardware/clocks.h"
+#include "hardware/sync.h"
+
+#include "tusb.h"
+
+#if MEDIA_TINYUSB_EPX_BULK
+#include "tinyusb_epx.h"
+#endif
+
+#include "board_init.h"
+#include "cd_audio.h"
+#include "cd_cdb.h"
+#include "cd_msf.h"
+#include "cd_player.h"
+#include "cd_read.h"
+#include "cd_ring.h"
+#include "cd_toc.h"
+#include "disc.h"
+#include "i2s.h"
+
+/*
+ * Audio buffered before the consumer is allowed to start. Two seconds, which
+ * at the 850 kB/s this drive manages takes about 0.4 s to accumulate, so the
+ * cost is not the pre-roll itself -- it is the seek and the spin-up that
+ * precede it.
+ */
+#define PREROLL_SECTORS (2 * CD_SECTORS_PER_SECOND)
+
+/* How long audio_quiet() waits for core 1 to confirm it has stopped popping.
+ * A half buffer is 13.3 ms, so core 1 answers within that unless it is wedged;
+ * 200 ms is a generous bound that still fails rather than hanging. */
+#define QUIET_TIMEOUT_MS 200
+
+/* Cadence of the `mon` status line. */
+#define MONITOR_INTERVAL_MS 2000
+
+/* --- Shared with core 1 ------------------------------------------------- */
+
+typedef enum { AUDIO_SILENT = 0, AUDIO_PLAY = 1 } audio_mode_t;
+
+/* Written by core 0, read by core 1. */
+static volatile audio_mode_t audio_mode = AUDIO_SILENT;
+
+/* Written by core 1, read by core 0: "I have run a fill and did not pop." */
+static volatile bool audio_quiet_ack;
+
+/*
+ * The consumer. Called from core 1 with room for one sector of I2S words.
+ *
+ * In AUDIO_SILENT it writes explicit silence and returns true rather than
+ * returning false, so the driver's `starved` counter keeps its narrow meaning:
+ * the source had audio to play and could not produce it. A pause must not
+ * look like an underrun in the acceptance figures.
+ */
+static bool __not_in_flash_func(ring_fill)(uint32_t *words, void *ctx) {
+    (void)ctx;
+
+    if (audio_mode != AUDIO_PLAY) {
+        cd_audio_silence_i2s(words, MEDIA_I2S_HALF_WORDS);
+        /* Publish the silence before the acknowledgement, so core 0 cannot
+         * see the ack while this core is still inside the fill. */
+        __dmb();
+        audio_quiet_ack = true;
+        return true;
+    }
+
+    return cd_ring_pop_i2s(words);
+}
+
+static void core1_audio(void) {
+    /* Both halves start as silence, so BCLK and LRCLK are running and the
+     * PCM5102A's PLL is locked before any audio arrives. */
+    media_i2s_init(ring_fill, NULL);
+    for (;;) {
+        media_i2s_task();
+    }
+}
+
+/* --- Transport state (core 0) ------------------------------------------- */
+
+typedef enum {
+    ST_STOPPED = 0,
+    ST_PREROLL,  /* span chosen, buffering, consumer still silent */
+    ST_PLAYING,
+    ST_PAUSED
+} state_t;
+
+static state_t  state;
+static uint8_t  span_track;  /* track the span was started from */
+static uint32_t span_start;  /* first LBA of the span */
+static uint32_t span_end;    /* one past the last LBA of the span */
+static uint32_t lba_next;    /* producer cursor */
+static bool     producer_done;
+
+/* Single-sector isolation after a chunk failure, so one bad sector costs one
+ * sector of silence rather than a whole chunk. Same policy as M3. */
+static uint32_t isolate_until_lba;
+static uint32_t sector_attempts;
+
+static uint32_t in_flight_sectors;
+static uint32_t chunk_pref = CD_READ_DEFAULT_SECTORS_PER_CMD;
+
+/*
+ * Span generation, bumped every time the span changes.
+ *
+ * `next`, `prev` and `play <n>` can all be typed while a READ CD is in flight.
+ * disc.c delivers that completion from disc_task() afterwards, by which point
+ * the ring has been reset and lba_next points into the new span -- so without
+ * this, chunk_done() would push 16 sectors of the *previous* track into the
+ * new ring and play them first. The completion carries the generation it was
+ * submitted under and is discarded if it no longer matches.
+ */
+static uint32_t span_gen;
+static uint32_t in_flight_gen;
+
+/* Counters for the acceptance report. */
+static uint32_t stat_cmds;
+static uint32_t stat_sectors_bad;
+static uint32_t stat_retries;
+static uint32_t stat_short_xfers;
+static uint32_t stat_start_ms;
+/* media_i2s_reset_stats() leaves the frame counter running, because
+ * media_i2s_measure_fs_millihz() needs it monotonic. So the span's own frame
+ * count is a delta against this. */
+static uint64_t stat_frames_at_start;
+
+static bool     monitor = true;
+static uint32_t next_monitor_ms;
+
+/* One READ CD command's worth of sectors, sized to the hard ceiling so
+ * chunk_pref can be raised at runtime. */
+static uint8_t stage[CD_READ_MAX_SECTORS_PER_CMD * CD_SECTOR_BYTES];
+
+/* Substituted for a sector that will not read (section 6). */
+static const uint8_t silence[CD_SECTOR_BYTES] = {0};
+
+/* --- Helpers ------------------------------------------------------------ */
+
+static const char *state_str(void) {
+    switch (state) {
+        case ST_STOPPED: return "stopped";
+        case ST_PREROLL: return "buffering";
+        case ST_PLAYING: return "playing";
+        case ST_PAUSED:  return "paused";
+    }
+    return "?";
+}
+
+/* Sectors the consumer has played since the span began. Every span starts
+ * with a ring reset, so the ring's own counter is the span position. */
+static uint32_t played_sectors(void) {
+    cd_ring_stats_t s;
+    cd_ring_get_stats(&s);
+    uint32_t played = (uint32_t)s.popped;
+    uint32_t span = span_end - span_start;
+    return (played > span) ? span : played;
+}
+
+/*
+ * The sector now leaving the ring -- what you are actually hearing.
+ *
+ * Clamped to the last sector of the span rather than one past it: span_end is
+ * the lead-out or a data track, so it belongs to no audio track, and the final
+ * status line of a span would otherwise report track 0.
+ */
+static uint32_t playing_lba(void) {
+    if (span_end <= span_start) {
+        return span_start; /* nothing is playing */
+    }
+    uint32_t lba = span_start + played_sectors();
+    return (lba >= span_end) ? span_end - 1u : lba;
+}
+
+/*
+ * Stop core 1 popping the ring, and wait until it confirms it has.
+ *
+ * Required before cd_ring_reset(), which writes both indices and so cannot
+ * race a pop. Returns false if core 1 did not answer, which means something
+ * is badly wrong on that core; the caller reports it rather than resetting the
+ * ring underneath a running consumer.
+ */
+static bool audio_quiet(void) {
+    audio_quiet_ack = false;
+    __dmb();
+    audio_mode = AUDIO_SILENT;
+    __dmb();
+
+    uint32_t deadline = to_ms_since_boot(get_absolute_time()) + QUIET_TIMEOUT_MS;
+    while (!audio_quiet_ack) {
+        if ((int32_t)(to_ms_since_boot(get_absolute_time()) - deadline) >= 0) {
+            return false;
+        }
+        tight_loop_contents();
+    }
+    __dmb();
+    return true;
+}
+
+/* --- The producer ------------------------------------------------------- */
+
+static void chunk_done(bool ok, uint8_t csw_status, uint32_t residue, void *ctx);
+
+static void submit_next_chunk(void) {
+    uint32_t remaining = span_end - lba_next;
+    uint32_t pref = (lba_next < isolate_until_lba) ? 1u : chunk_pref;
+
+    uint32_t n = cd_read_plan_chunk(remaining, cd_ring_free(), pref);
+    if (n == 0) {
+        return; /* ring full, or nothing left: not an error */
+    }
+
+    uint8_t cdb[16];
+    size_t cdb_len = cd_cdb_read_cd(cdb, lba_next, n);
+
+    if (!disc_submit(cdb, cdb_len, stage, n * CD_SECTOR_BYTES, chunk_done, NULL)) {
+        return; /* slot busy or endpoint contention: retry next loop */
+    }
+    in_flight_sectors = n;
+    in_flight_gen = span_gen;
+    stat_cmds++;
+}
+
+/*
+ * Push `n` sectors from the staging buffer into the ring.
+ *
+ * A refused push means the ring filled while this chunk was in flight. Unlike
+ * M3's fill mode that is not the finish line here: the consumer is draining,
+ * so room appears shortly. The sectors are dropped and re-read, which costs a
+ * re-read but never plays them out of order -- so the producer cursor only
+ * advances over sectors that were actually accepted.
+ */
+static uint32_t accept_sectors(uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        if (!cd_ring_push(stage + (size_t)i * CD_SECTOR_BYTES)) {
+            lba_next += i;
+            return i;
+        }
+    }
+    lba_next += n;
+    return n;
+}
+
+static void chunk_done(bool ok, uint8_t csw_status, uint32_t residue, void *ctx) {
+    (void)ctx;
+
+    if (state == ST_STOPPED || producer_done) {
+        return; /* aborted while in flight */
+    }
+    if (in_flight_gen != span_gen) {
+        return; /* the span changed under this command; its data is stale */
+    }
+
+    uint32_t asked_bytes = in_flight_sectors * CD_SECTOR_BYTES;
+
+    if (ok && residue == 0) {
+        (void)accept_sectors(in_flight_sectors);
+        sector_attempts = 0;
+        if (lba_next >= isolate_until_lba) {
+            isolate_until_lba = 0;
+        }
+        return;
+    }
+
+    /* Short transfer, good status: keep the whole sectors that arrived. */
+    if (ok && residue < asked_bytes) {
+        uint32_t whole = (asked_bytes - residue) / CD_SECTOR_BYTES;
+        stat_short_xfers++;
+        printf("play: short transfer at LBA %lu (%lu of %lu sectors)\n",
+               (unsigned long)lba_next, (unsigned long)whole,
+               (unsigned long)in_flight_sectors);
+        uint32_t took = (whole > 0) ? accept_sectors(whole) : 0;
+        isolate_until_lba = lba_next + (in_flight_sectors - took);
+        sector_attempts = 0;
+        return;
+    }
+
+    /* Hard failure on a multi-sector chunk: drop to single sectors so one bad
+     * sector does not cost the whole chunk. */
+    if (in_flight_sectors > 1) {
+        printf("play: chunk of %lu at LBA %lu failed (CSW %u); isolating\n",
+               (unsigned long)in_flight_sectors, (unsigned long)lba_next, csw_status);
+        isolate_until_lba = lba_next + in_flight_sectors;
+        sector_attempts = 0;
+        stat_retries++;
+        return;
+    }
+
+    sector_attempts++;
+    stat_retries++;
+    if (sector_attempts < CD_READ_MAX_RETRIES) {
+        return; /* the next submit retries the same LBA */
+    }
+
+    printf("play: LBA %lu unreadable after %u attempts; silence substituted\n",
+           (unsigned long)lba_next, (unsigned)CD_READ_MAX_RETRIES);
+    if (cd_ring_push(silence)) {
+        lba_next++;
+        stat_sectors_bad++;
+        sector_attempts = 0;
+    }
+    /* If even the silence did not fit, the ring is full: try again shortly,
+     * with sector_attempts left at its limit so this branch repeats. */
+}
+
+/* --- Transport ---------------------------------------------------------- */
+
+static void report_playback(const char *why) {
+    cd_ring_stats_t r;
+    cd_ring_get_stats(&r);
+    media_i2s_stats_t a;
+    media_i2s_get_stats(&a);
+
+    uint32_t ms = to_ms_since_boot(get_absolute_time()) - stat_start_ms;
+    char pos[16];
+    cd_format_mmss((uint32_t)r.popped, pos, sizeof(pos));
+
+    printf("\n--- playback report (%s) ---\n", why);
+    printf("  played        %s of audio (%llu sectors)\n", pos,
+           (unsigned long long)r.popped);
+    printf("  elapsed       %lu.%03lu s\n",
+           (unsigned long)(ms / 1000u), (unsigned long)(ms % 1000u));
+    printf("  ring          pushed %llu, drops %llu, underruns %llu\n",
+           (unsigned long long)r.pushed, (unsigned long long)r.drops,
+           (unsigned long long)r.underruns);
+    uint64_t frames = (a.frames > stat_frames_at_start)
+                          ? a.frames - stat_frames_at_start : 0;
+    printf("  i2s           %llu frames out (%llu.%03llu s), starved %lu, late %lu\n",
+           (unsigned long long)frames,
+           (unsigned long long)(frames / MEDIA_I2S_FS_HZ),
+           (unsigned long long)((frames % MEDIA_I2S_FS_HZ) * 1000u / MEDIA_I2S_FS_HZ),
+           (unsigned long)a.starved, (unsigned long)a.late);
+    printf("  drive         %lu commands, %lu retries, %lu short, %lu silenced\n",
+           (unsigned long)stat_cmds, (unsigned long)stat_retries,
+           (unsigned long)stat_short_xfers, (unsigned long)stat_sectors_bad);
+#if MEDIA_TINYUSB_EPX_BULK
+    printf("  epx           %lu conflicts, %lu stale avail\n",
+           (unsigned long)hcd_rp2040_epx_conflicts,
+           (unsigned long)hcd_rp2040_epx_stale_avail);
+#endif
+    if (r.underruns == 0 && a.starved == 0 && a.late == 0) {
+        printf("  no underruns.\n");
+    } else {
+        printf("  UNDERRUNS: %llu ring, %lu starved, %lu late.\n",
+               (unsigned long long)r.underruns, (unsigned long)a.starved,
+               (unsigned long)a.late);
+    }
+    printf("\n");
+}
+
+static void transport_stop(const char *why) {
+    if (state == ST_STOPPED) {
+        return;
+    }
+    bool quiet = audio_quiet();
+    state = ST_STOPPED;
+    producer_done = true;
+    disc_set_polling(true);
+
+    if (!quiet) {
+        printf("play: WARNING core 1 did not go quiet; ring left alone\n");
+    } else {
+        cd_ring_reset();
+    }
+    if (why) {
+        printf("play: stopped (%s)\n", why);
+        report_playback(why);
+    }
+    span_gen++;
+    span_track = CD_PLAYER_NO_TRACK;
+    span_start = span_end = lba_next = 0;
+}
+
+/* Begin a span at `track`. Discards whatever was buffered. */
+static bool transport_play(uint8_t track) {
+    if (!disc_has_toc()) {
+        printf("play: no TOC yet (is a disc loaded?)\n");
+        return false;
+    }
+    const cd_toc_t *toc = disc_toc();
+
+    uint32_t start = 0, end = 0;
+    if (!cd_player_span(toc, track, &start, &end)) {
+        printf("play: track %u is not playable audio\n", track);
+        return false;
+    }
+
+    /* Silence the consumer before touching the ring indices. */
+    if (!audio_quiet()) {
+        printf("play: core 1 is not responding; not starting\n");
+        return false;
+    }
+    cd_ring_reset();
+
+    span_gen++;
+    span_track = track;
+    span_start = start;
+    span_end = end;
+    lba_next = start;
+    producer_done = false;
+    isolate_until_lba = 0;
+    sector_attempts = 0;
+    in_flight_sectors = 0;
+    stat_cmds = stat_sectors_bad = stat_retries = stat_short_xfers = 0;
+    stat_start_ms = to_ms_since_boot(get_absolute_time());
+    next_monitor_ms = stat_start_ms;
+    media_i2s_stats_t a0;
+    media_i2s_get_stats(&a0);
+    stat_frames_at_start = a0.frames;
+    media_i2s_reset_stats();
+
+    disc_set_polling(false);
+    state = ST_PREROLL;
+
+    char len[16];
+    cd_format_mmss(end - start, len, sizeof(len));
+    printf("play: track %u, LBA %lu..%lu (%s of audio to the end of the span)\n",
+           track, (unsigned long)start, (unsigned long)end, len);
+    return true;
+}
+
+static void transport_pause(void) {
+    if (state != ST_PLAYING && state != ST_PREROLL) {
+        printf("play: not playing\n");
+        return;
+    }
+    audio_mode = AUDIO_SILENT;
+    __dmb();
+    state = ST_PAUSED;
+    /* The producer keeps filling: pausing is free buffer. */
+    const cd_toc_t *toc = disc_toc();
+    uint32_t lba = playing_lba();
+    char pos[16];
+    cd_format_mmss(cd_player_track_offset(toc, cd_player_track_at(toc, lba), lba),
+                   pos, sizeof(pos));
+    printf("play: paused at %s (clocks still running)\n", pos);
+}
+
+static void transport_resume(void) {
+    if (state != ST_PAUSED) {
+        printf("play: not paused\n");
+        return;
+    }
+    /* Back to pre-roll rather than straight to playing: if the pause was long
+     * and the span had not finished buffering, this re-checks it. */
+    state = (cd_ring_level() >= PREROLL_SECTORS || producer_done)
+                ? ST_PLAYING : ST_PREROLL;
+    if (state == ST_PLAYING) {
+        audio_mode = AUDIO_PLAY;
+        __dmb();
+    }
+    printf("play: resumed\n");
+}
+
+static void transport_skip(bool forward) {
+    if (!disc_has_toc()) {
+        printf("play: no TOC yet\n");
+        return;
+    }
+    const cd_toc_t *toc = disc_toc();
+
+    /* Stopped, there is no position to skip from: `next` starts the disc and
+     * `prev` has nowhere to go. Without this, playing_lba() would return 0,
+     * which is a valid LBA on track 1, and `next` would start at track 2. */
+    if (state == ST_STOPPED) {
+        uint8_t first = cd_player_first_audio(toc);
+        if (!forward) {
+            printf("play: stopped; nothing to go back from\n");
+        } else if (first == CD_PLAYER_NO_TRACK) {
+            printf("play: no audio tracks on this disc\n");
+        } else {
+            (void)transport_play(first);
+        }
+        return;
+    }
+
+    uint8_t here = cd_player_track_at(toc, playing_lba());
+    if (here == CD_PLAYER_NO_TRACK) {
+        here = span_track;
+    }
+
+    uint8_t target;
+    if (forward) {
+        target = cd_player_next_audio(toc, here);
+        if (target == CD_PLAYER_NO_TRACK) {
+            transport_stop("end of disc");
+            return;
+        }
+    } else {
+        uint32_t off = cd_player_track_offset(toc, here, playing_lba());
+        target = cd_player_prev_target(toc, here, off);
+        if (target == CD_PLAYER_NO_TRACK) {
+            printf("play: nowhere to go back to\n");
+            return;
+        }
+    }
+    (void)transport_play(target);
+}
+
+/* --- The playback loop -------------------------------------------------- */
+
+static void play_task(void) {
+    if (state == ST_STOPPED) {
+        return;
+    }
+
+    if (!disc_present()) {
+        transport_stop("drive gone");
+        return;
+    }
+
+    /* Producer: keep reading until the span is read out. */
+    if (!producer_done) {
+        if (lba_next >= span_end) {
+            producer_done = true;
+        } else if (!disc_busy()) {
+            submit_next_chunk();
+        }
+    }
+
+    /* Pre-roll: let the consumer start once there is a cushion, or at once if
+     * the whole span is already buffered (a very short span). */
+    if (state == ST_PREROLL &&
+        (cd_ring_level() >= PREROLL_SECTORS || producer_done)) {
+        state = ST_PLAYING;
+        audio_mode = AUDIO_PLAY;
+        __dmb();
+        printf("play: buffered %lu sectors, starting\n",
+               (unsigned long)cd_ring_level());
+    }
+
+    /* End of the span: the producer has read it all and the consumer has
+     * played it all. */
+    if (producer_done && state == ST_PLAYING &&
+        played_sectors() >= (span_end - span_start) && cd_ring_level() == 0) {
+        audio_mode = AUDIO_SILENT;
+        __dmb();
+        printf("play: end of audio\n");
+        transport_stop("end of audio");
+        return;
+    }
+
+    if (!monitor || state == ST_PAUSED) {
+        return;
+    }
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    if ((int32_t)(now - next_monitor_ms) < 0) {
+        return;
+    }
+    next_monitor_ms = now + MONITOR_INTERVAL_MS;
+
+    const cd_toc_t *toc = disc_toc();
+    uint32_t lba = playing_lba();
+    uint8_t tr = cd_player_track_at(toc, lba);
+    char pos[16], len[16];
+    cd_format_mmss(cd_player_track_offset(toc, tr, lba), pos, sizeof(pos));
+    cd_format_mmss(cd_player_track_length(toc, tr), len, sizeof(len));
+
+    cd_ring_stats_t r;
+    cd_ring_get_stats(&r);
+    media_i2s_stats_t a;
+    media_i2s_get_stats(&a);
+    printf("%s: track %u %s/%s  ring %lu%%  underruns %llu/%lu/%lu\n",
+           state_str(), tr, pos, len,
+           (unsigned long)(cd_ring_fill_permille() / 10u),
+           (unsigned long long)r.underruns,
+           (unsigned long)a.starved, (unsigned long)a.late);
+}
+
+/* --- Console ------------------------------------------------------------ */
+
+static void cmd_toc(void) {
+    if (!disc_has_toc()) {
+        printf("no TOC yet\n");
+        return;
+    }
+    const cd_toc_t *toc = disc_toc();
+    printf("--- disc: %u tracks ---\n", toc->count);
+    for (uint8_t i = 0; i < toc->count; i++) {
+        const cd_track_t *tr = &toc->tracks[i];
+        char len[16];
+        cd_format_mmss(tr->length_sectors, len, sizeof(len));
+        printf("  track %2u  %s  start LBA %7ld  %s\n", tr->number,
+               tr->is_audio ? "audio" : "data ", (long)tr->start_lba, len);
+    }
+    uint8_t first = cd_player_first_audio(toc);
+    uint32_t s = 0, e = 0;
+    if (first != CD_PLAYER_NO_TRACK && cd_player_span(toc, first, &s, &e)) {
+        char len[16];
+        cd_format_mmss(e - s, len, sizeof(len));
+        printf("  playable span from track %u: LBA %lu..%lu (%s)\n", first,
+               (unsigned long)s, (unsigned long)e, len);
+    }
+}
+
+static void cmd_status(void) {
+    printf("state       %s\n", state_str());
+    if (state != ST_STOPPED) {
+        const cd_toc_t *toc = disc_toc();
+        uint32_t lba = playing_lba();
+        uint8_t tr = cd_player_track_at(toc, lba);
+        char pos[16], len[16], spn[16];
+        cd_format_mmss(cd_player_track_offset(toc, tr, lba), pos, sizeof(pos));
+        cd_format_mmss(cd_player_track_length(toc, tr), len, sizeof(len));
+        cd_format_mmss(span_end - span_start, spn, sizeof(spn));
+        printf("track       %u, %s of %s\n", tr, pos, len);
+        printf("span        track %u, LBA %lu..%lu (%s)\n", span_track,
+               (unsigned long)span_start, (unsigned long)span_end, spn);
+        printf("playing LBA %lu, producer at %lu (%lu ahead)\n",
+               (unsigned long)lba, (unsigned long)lba_next,
+               (unsigned long)(lba_next > lba ? lba_next - lba : 0));
+    }
+    printf("ring        %lu/%lu sectors (%lu%%, %lu.%lu s of audio)\n",
+           (unsigned long)cd_ring_level(), (unsigned long)cd_ring_usable(),
+           (unsigned long)(cd_ring_fill_permille() / 10u),
+           (unsigned long)(cd_ring_level() / CD_SECTORS_PER_SECOND),
+           (unsigned long)((cd_ring_level() % CD_SECTORS_PER_SECOND) * 10u
+                           / CD_SECTORS_PER_SECOND));
+    printf("drive       %s, %s\n",
+           disc_present() ? "present" : "absent",
+           disc_ready() ? "ready" : "not ready");
+    printf("chunk       %lu sectors per command\n", (unsigned long)chunk_pref);
+}
+
+static void cmd_help(void) {
+    printf(
+        "\ncommands:\n"
+        "  help              this list\n"
+        "  toc               list the tracks\n"
+        "  play [track]      play from a track (default: first audio, or resume)\n"
+        "  pause             silence the output, keep the buffer and the clocks\n"
+        "  stop              stop and empty the buffer\n"
+        "  next              skip to the next audio track\n"
+        "  prev              back a track, or restart this one if >%us in\n"
+        "  status            state, position, buffer fill\n"
+        "  stats             the full playback report\n"
+        "  chunk <n>         sectors per READ CD command (1..%u)\n"
+        "  mon               toggle the periodic status line\n\n",
+        (unsigned)CD_PLAYER_RESTART_SECONDS,
+        (unsigned)CD_READ_MAX_SECTORS_PER_CMD);
+}
+
+static void skip_spaces(const char **p) {
+    while (**p == ' ' || **p == '\t') {
+        (*p)++;
+    }
+}
+
+static bool next_u32(const char **p, uint32_t *out) {
+    skip_spaces(p);
+    if (**p < '0' || **p > '9') {
+        return false;
+    }
+    uint32_t v = 0;
+    while (**p >= '0' && **p <= '9') {
+        v = v * 10u + (uint32_t)(**p - '0');
+        (*p)++;
+    }
+    *out = v;
+    return true;
+}
+
+static bool word_is(const char **p, const char *word) {
+    const char *s = *p;
+    size_t n = strlen(word);
+    if (strncmp(s, word, n) != 0) {
+        return false;
+    }
+    if (s[n] != '\0' && s[n] != ' ' && s[n] != '\t') {
+        return false;
+    }
+    *p = s + n;
+    return true;
+}
+
+static char line[64];
+static size_t line_len;
+
+static void run_line(void) {
+    const char *p = line;
+    skip_spaces(&p);
+
+    if (*p == '\0') {
+        return;
+    } else if (word_is(&p, "help") || word_is(&p, "?")) {
+        cmd_help();
+    } else if (word_is(&p, "toc")) {
+        cmd_toc();
+    } else if (word_is(&p, "play")) {
+        uint32_t t = 0;
+        if (next_u32(&p, &t)) {
+            if (t == 0 || t > CD_MAX_TRACKS) {
+                printf("usage: play [1..%u]\n", CD_MAX_TRACKS);
+            } else {
+                (void)transport_play((uint8_t)t);
+            }
+        } else if (state == ST_PAUSED) {
+            transport_resume();
+        } else if (state == ST_PLAYING || state == ST_PREROLL) {
+            printf("play: already playing\n");
+        } else if (!disc_has_toc()) {
+            printf("play: no TOC yet (is a disc loaded?)\n");
+        } else {
+            uint8_t first = cd_player_first_audio(disc_toc());
+            if (first == CD_PLAYER_NO_TRACK) {
+                printf("play: no audio tracks on this disc\n");
+            } else {
+                (void)transport_play(first);
+            }
+        }
+    } else if (word_is(&p, "pause")) {
+        transport_pause();
+    } else if (word_is(&p, "stop")) {
+        if (state == ST_STOPPED) {
+            printf("play: already stopped\n");
+        } else {
+            transport_stop("stop command");
+        }
+    } else if (word_is(&p, "next")) {
+        transport_skip(true);
+    } else if (word_is(&p, "prev")) {
+        transport_skip(false);
+    } else if (word_is(&p, "status")) {
+        cmd_status();
+    } else if (word_is(&p, "stats")) {
+        report_playback("on request");
+    } else if (word_is(&p, "chunk")) {
+        uint32_t n = 0;
+        if (next_u32(&p, &n) && n >= 1 && n <= CD_READ_MAX_SECTORS_PER_CMD) {
+            chunk_pref = n;
+            printf("chunk: %lu sectors per command\n", (unsigned long)n);
+        } else {
+            printf("usage: chunk <1..%u>\n", CD_READ_MAX_SECTORS_PER_CMD);
+        }
+    } else if (word_is(&p, "mon")) {
+        monitor = !monitor;
+        printf("mon: %s\n", monitor ? "on" : "off");
+    } else {
+        printf("unknown command. `help` for the list.\n");
+    }
+}
+
+static void console_task(void) {
+    int c = getchar_timeout_us(0);
+    while (c != PICO_ERROR_TIMEOUT) {
+        if (c == '\r' || c == '\n') {
+            printf("\n");
+            line[line_len] = '\0';
+            run_line();
+            line_len = 0;
+            printf("> ");
+        } else if (c == 8 || c == 127) {
+            if (line_len > 0) {
+                line_len--;
+                printf("\b \b");
+            }
+        } else if (c >= ' ' && c < 127 && line_len < sizeof(line) - 1) {
+            line[line_len++] = (char)c;
+            putchar(c);
+        }
+        c = getchar_timeout_us(0);
+    }
+}
+
+/* --- main --------------------------------------------------------------- */
+
+int main(void) {
+    media_stdio_early();
+    printf("\n\n=== M5: playback ===\n");
+    printf("boot      : alive at %lu kHz; configuring clock and PSRAM...\n",
+           (unsigned long)(clock_get_hz(clk_sys) / 1000u));
+
+    bool psram_ok = media_init_clock_and_psram();
+    media_stdio_resync();
+
+    printf("sys clock : %lu kHz\n", (unsigned long)(clock_get_hz(clk_sys) / 1000u));
+    printf("PSRAM     : %s\n", psram_ok ? "initialised" : "FAILED");
+    printf("i2s rate  : %lu.%03lu Hz, DATA GPIO%d BCLK GPIO%d LRCLK GPIO%d\n",
+           (unsigned long)(MEDIA_I2S_FS_MILLIHZ / 1000u),
+           (unsigned long)(MEDIA_I2S_FS_MILLIHZ % 1000u),
+           PICO_MEDIA_I2S_DATA_PIN, PICO_MEDIA_I2S_BCLK_PIN,
+           PICO_MEDIA_I2S_LRCLK_PIN);
+    printf("ring      : %lu sectors usable (%lu s of audio)\n",
+           (unsigned long)cd_ring_usable(),
+           (unsigned long)(cd_ring_usable() / CD_SECTORS_PER_SECOND));
+    printf("preroll   : %u sectors (%u s)\n",
+           (unsigned)PREROLL_SECTORS, (unsigned)(PREROLL_SECTORS / CD_SECTORS_PER_SECOND));
+
+    cd_ring_reset();
+
+    /* Core 1 owns the I2S driver, so it must claim the PIO and the DMA IRQ
+     * itself. Launch it before the USB stack so the DAC's PLL is locked on
+     * silence well before the first sector arrives. */
+    multicore_launch_core1(core1_audio);
+    sleep_ms(50);
+    printf("audio     : core 1 running, output silent\n");
+
+    disc_init();
+    printf("usb       : host started; waiting for a drive\n");
+    printf("\nIf the DAC is silent, check its SCK pin is tied to GND"
+           " (docs/hardware.md).\n");
+    cmd_help();
+    printf("> ");
+
+    for (;;) {
+        disc_task();
+        play_task();
+        console_task();
+    }
+}

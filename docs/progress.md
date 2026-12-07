@@ -1626,3 +1626,203 @@ is the MCLK input, not a serial clock. Floating, the module typically
 outputs nothing or something unstable while looking correctly wired, which
 is indistinguishable from a firmware fault. Some modules ground it with a
 solder bridge already -- check continuity first (`docs/hardware.md`).
+
+### First hardware result: there is a tone
+
+Reported from the board: a tone is playing. That settles the parts of M4 that
+could only fail audibly -- the PIO framing, the autopull, and the chained-DMA
+handoff are producing a recognisable 1 kHz sine rather than buzz, an octave
+shift or silence. The remaining M4 items (`run 600` for `starved 0`/`late 0`,
+`fs`, both channels, `silence`/`on`) are still outstanding, and the
+acceptance criterion is the ten-minute run.
+
+M5 was built against this partial result rather than after it: the ten-minute
+run needs no attention while it happens, and nothing in M5 changes the I2S
+driver.
+
+## M5 -- playback
+
+Status: **built, not yet run on hardware.**
+
+Acceptance (section 8): "A disc plays from the ring buffer through I2S with no
+audible glitches. Play, pause, stop, next, previous work from the UART
+console."
+
+### What was already done
+
+Less than it looked like. `cd_ring_pop_i2s()` is already exactly the shape of
+`media_i2s_fill_fn` -- it takes a `uint32_t *` and returns false when it has
+nothing -- because M3 wrote the stand-in consumer against the real consumer
+path on purpose. So the audio side of M5 is one function:
+
+```c
+static bool __not_in_flash_func(ring_fill)(uint32_t *words, void *ctx) {
+    if (audio_mode != AUDIO_PLAY) {
+        cd_audio_silence_i2s(words, MEDIA_I2S_HALF_WORDS);
+        __dmb();
+        audio_quiet_ack = true;
+        return true;
+    }
+    return cd_ring_pop_i2s(words);
+}
+```
+
+Everything else in M5 is transport: deciding what to read, when to start, and
+what the controls mean.
+
+### Playback is a span, not a track
+
+Audio tracks on a CD are contiguous -- track n+1 starts at exactly the sector
+after track n ends, which M2 proved on this disc by showing the lengths close
+on the lead-out with no slack at any of the eleven boundaries. So playing from
+track 3 is one unbroken read from track 3's first sector to the end of the
+audio. The track boundaries exist only in the TOC.
+
+That is worth stating plainly because of what follows from it: **the gapless
+transitions M6 asks for come for free in M5**, not because anything clever was
+written, but because there is nothing to do at a boundary and therefore
+nothing that can glitch. No buffer flush, no re-seek, no state change. The
+consumer does not know a boundary went past.
+
+A span ends only where the audio does: at the lead-out, or at a data track.
+Stopping at a data track is not cosmetic -- a data track read as CD-DA is
+full-scale noise, and CD-Extra discs (audio tracks then a data track) are
+common enough that playing one into headphones is a realistic accident. The
+span walk therefore extends only through tracks that are audio *and* start
+exactly where the previous one ended, so a data track, a missing track number,
+or a TOC whose addresses do not add up all end the span instead of being
+played.
+
+### Position comes from the consumer, not the producer
+
+The producer runs up to 46 seconds ahead of the audio, so its cursor is not
+what you are hearing. `cd_ring_pop_i2s()` counts sectors and every span starts
+with a ring reset, so:
+
+    playing LBA = span_start + ring.popped
+
+and the track and elapsed time follow from that through `cd_player_track_at()`
+and `cd_player_track_offset()`. One consequence worth knowing: during an
+underrun the counter stalls while the clock keeps running, so the reported
+position lags by however much silence was inserted. That is the honest
+reading -- it is the position in the *data*, and no sectors are skipped.
+
+### The two places the lock-free ring is not enough
+
+Steady-state playback needs no synchronisation: core 0 only writes `head`,
+core 1 only writes `tail`, and `cd_ring.c` has the barriers. The two
+exceptions both come from the transport:
+
+1. **`cd_ring_reset()` writes both indices**, so it cannot race a pop.
+   `audio_quiet()` is the handshake: core 0 sets `audio_mode = AUDIO_SILENT`,
+   clears the ack and waits for core 1 to confirm it has run a fill without
+   popping. Core 1 cannot pop again while the mode is silent, so once the ack
+   lands core 0 owns the ring. It times out after 200 ms (a half buffer is
+   13.3 ms) and refuses to reset rather than hanging or resetting underneath a
+   running consumer.
+
+2. **Starting with an empty ring would starve instantly**, so a span pre-rolls
+   150 sectors (2 s) before the consumer is allowed to pop. At 850 kB/s that
+   takes about 0.4 s to accumulate, so the pre-roll is not what you wait for
+   -- the seek and the spin-up are.
+
+A pause writes *explicit* silence and returns true rather than returning
+false, so the driver's `starved` counter keeps its narrow meaning: the source
+had audio and could not produce it. A pause must not look like an underrun in
+the acceptance figures.
+
+### Bugs found in review, before any of it ran
+
+**Stale sectors from the previous span.** `next`, `prev` and `play <n>` can
+all be typed while a READ CD is in flight. `disc.c` delivers that completion
+from `disc_task()` afterwards -- by which point the ring has been reset and
+`lba_next` points into the new span -- so `chunk_done()` would have pushed 16
+sectors of the *previous* track into the fresh ring and played them first. A
+skip would have started with a fifth of a second of the wrong track. Fixed
+with a span generation counter: the completion carries the generation it was
+submitted under and is discarded if it no longer matches.
+
+**`next` while stopped would have started at track 2.** With nothing playing,
+`playing_lba()` returns `span_start`, which is 0, and 0 is a perfectly valid
+LBA on track 1 -- so "the next track after here" resolved to track 2. Now a
+skip from stopped is handled explicitly: `next` starts the disc, `prev` says
+there is nowhere to go back from.
+
+**The last status line of a span reported track 0.** `span_end` is the
+lead-out or a data track, so it belongs to no audio track. `playing_lba()` now
+clamps to the last sector of the span.
+
+**A placeholder left in the pause message**, which would have printed the word
+"position" where the position goes.
+
+**The frame count in the report was cumulative since boot.**
+`media_i2s_reset_stats()` deliberately leaves `stat_frames` monotonic because
+`media_i2s_measure_fs_millihz()` needs it that way, so the report now
+subtracts its own baseline instead of claiming a boot-wide figure is the
+span's.
+
+### A hole the new tests found in old code
+
+`test_cd_player.c`'s NULL-TOC test segfaulted on the first run.
+`cd_toc_find_track()` dereferences its argument unguarded, and a NULL TOC is
+the normal state before a disc has been read -- which is most of the time, and
+is exactly what the console calls these functions with. Guarded inside
+`cd_player.c` rather than by changing `cd_toc.c`'s contract, since
+`cd_player.h` is the header that promises NULL safety.
+
+### Host tests
+
+`tests/test_cd_player.c`, 173 checks. The transport arithmetic is pure, so all
+of it is testable without the board:
+
+- The real test disc, with the addresses M2 read off the drive and M3 verified
+  byte-for-byte. **Every one of its 215,435 sectors** is checked against the
+  track it belongs to and the offset it should report. Eleven boundaries is
+  eleven chances for an off-by-one, and this is the check that would catch one.
+  The boundaries are also asserted individually, because an exhaustive loop
+  that is itself wrong fails quietly.
+- The lengths closing exactly on the lead-out -- the invariant M2 checked on
+  hardware, restated as a host test so a change to `cd_toc.c` that broke it
+  fails here rather than in a listening test.
+- CD-Extra (audio then data): the span stops at the data track.
+- Mixed mode (data first): the first audio track is 2, `prev` from it is
+  nothing.
+- A data track in the *middle*: the span breaks on both sides of it, and
+  `next` steps over it.
+- A TOC with no lead-out, where the last track's length is unknown: that track
+  is unplayable rather than a track that ends the instant it starts.
+- Single-track and audio-free discs; NULL and zeroed TOCs.
+- `prev` restarting the current track past 3 s and stepping back before it,
+  including the first-track case where it restarts rather than doing nothing.
+
+Full suite: **164,595 checks, all passing.** Six firmware targets build with
+zero warnings; `play.uf2` is 108,544 bytes.
+
+### What M5 deliberately does not do
+
+- No watermark hysteresis and no explicit spin-down. The drive is read
+  whenever the ring has room, which fills the buffer and then naturally
+  idles because `cd_read_plan_chunk()` returns 0 with no room. Making the
+  drive actually rest, and keeping the buffer across a skip, is M6.
+- `next` and `prev` restart the span, discarding what was buffered, so a skip
+  costs a re-seek and a fresh pre-roll. Also M6.
+- No volume control. The PCM5102A has none and there is no DSP in the path.
+
+### What hardware has to settle
+
+The new risk in M5 is not the transport -- that is host-tested. It is that
+**this is the first time core 1 reads PSRAM while core 0 writes it.** Every
+earlier milestone had one core touching the ring. If the XIP cache coherency
+argument in `cd_ring.h` is wrong, it will show up as underruns or as audible
+corruption, and nothing on the host can tell us.
+
+| Check | Expected |
+|---|---|
+| `toc` | the 11 audio tracks, and a playable span of 215435 sectors from track 1 |
+| `play` | pre-roll line, then music, `ring 100%` within a few seconds |
+| sustained listen | `underruns 0/0/0` on every status line |
+| `pause` / `play` | audio stops and resumes, no pop, position preserved |
+| `next` / `prev` | the right track starts; `prev` twice goes back a track |
+| `stop` then `play` | starts from track 1 again |
+| a full disc | plays to `end of audio` with 0 underruns and 0 drops |
+| track boundaries | no click, gap or repeated audio at a boundary |

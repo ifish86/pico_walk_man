@@ -36,7 +36,6 @@
 /* The tone generator wants whole hertz; 44097 against the true 44097.222
  * puts the tone 5 ppm out, which is four orders of magnitude below what the
  * -63 ppm sample clock already contributes. */
-#define MEDIA_I2S_FS_HZ ((MEDIA_I2S_FS_MILLIHZ + 500u) / 1000u)
 
 #define DEFAULT_FREQ_HZ 1000u
 #define DEFAULT_AMP_PCT 50u /* -6.0 dBFS */
