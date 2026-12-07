@@ -5,7 +5,7 @@ the plan and acceptance criteria.
 
 ## M0 -- Bring-up
 
-Status: **builds and host tests pass; hardware run pending.**
+Status: **PASS on hardware.**
 
 ### What exists
 
@@ -76,6 +76,50 @@ integer, jitter-free way to synthesise one. Pinout in `docs/hardware.md`.
 sits with the arithmetic where the host tests can use the real value instead
 of a duplicated constant.
 
+### Confirmed by the M0 hardware run
+
+```
+sys clock      : 152400 kHz (target 152400 kHz)
+PSRAM          : available, 8192 KiB, runtime CS GPIO47
+PSRAM retune   : ok
+region         : 11000000 .. 117D9C3F (8039 KiB, 2058000 words)
+write+flush    : 902 ms,  8908 kB/s
+read+verify    : 405 ms, 19816 kB/s
+PASS: every word read back correctly.
+cd_ring        : pushed 8, popped 8, drops 0, underruns 1
+M0 PASS
+```
+
+The single underrun is the expected one: the smoke test deliberately pops an
+empty ring at the end to prove the refusal path works.
+
+This closed two open items at once:
+
+- **The hard-coded PSRAM path works.** With `PICO_PSRAM_CS_PIN` fixed and
+  auto-detect off, `runtime_init_setup_psram()` never calls
+  `gpio_set_function()` itself -- the bootrom muxes the CS pad from
+  `flash_devinfo` via `flash_start_xip()`. `runtime CS GPIO47` plus a clean
+  pattern test confirms that path, which is not the one `psram_cs_probe`
+  exercised.
+- **152.4 MHz is good.** `psram_configure_params()` picks divisor 2
+  (76.2 MHz QSPI) with a matching rxdelay, and all 2,058,000 words verify.
+  The clock chosen for the integer PIO divider costs nothing in PSRAM
+  stability.
+
+**Throughput, and why writes are slower than reads.** The PSRAM bus is quad
+at 76.2 MHz, so 38.1 MB/s is the theoretical ceiling. Reads hit 19.4 MB/s,
+about 51% of it, helped by sequential line prefetch. Writes hit 8.7 MB/s,
+about 23%, which is consistent with a read-allocate write-back cache: a store
+to a line that is not resident has to fill that line from PSRAM before the
+write can merge into it, so streaming writes move roughly twice the bus
+traffic. The figure also includes the full `xip_cache_clean_all()` pass.
+
+Neither number is a constraint on this project. M3 needs 705.6 kB/s of writes
+at 4x (352.8 kB/s at 2x) and playback needs 176.4 kB/s of reads, so the
+margins are about 12x and 110x respectively. No optimisation needed; if a
+future burst path ever wants more write bandwidth, writing whole cache lines
+rather than scattered words is the lever.
+
 ### Open items carried forward
 
 1. **No LED pin known.** `docs/hardware.md` does not record the core module's
@@ -83,21 +127,10 @@ of a duplicated constant.
    `PICO_DEFAULT_LED_PIN`, and `main.c` falls back to a UART heartbeat for the
    "blink" half of M0. Add the pin to the board header and the blink turns on
    with no other change.
-2. **The hard-coded PSRAM path is not the one the probe exercised.** The probe
-   used `PICO_AUTO_DETECT_PSRAM`, which calls
-   `gpio_set_function(pin, GPIO_FUNC_XIP_CS1)` explicitly. With
-   `PICO_PSRAM_CS_PIN` fixed in the board header and auto-detect off,
-   `runtime_init_setup_psram()` only sets `flash_devinfo` and calls
-   `psram_reinitialize()`; muxing the CS pad is left to the bootrom via
-   `flash_start_xip()`. Expected to work, but it is a different code path and
-   the M0 hardware run is what confirms it.
-3. **M4 needs no DAC init code.** With the PCM5102A confirmed as
+2. **M4 needs no DAC init code.** With the PCM5102A confirmed as
    hardware-strapped, M4 is purely PIO plus DMA plus the SCK-to-GND wiring
    check. Verify LRCK on a scope as section 7 asks; expect 44,097.2 Hz.
-4. **152.4 MHz is new.** PSRAM has only been proven at the stock 150 MHz. At
-   152.4 MHz `psram_configure_params()` picks divisor 2 (76.2 MHz QSPI) and a
-   matching rxdelay. The M0 run re-tests this.
-5. **Target 2x, not 4x, for M3.** Section 6 reads as though full-speed USB has
+3. **Target 2x, not 4x, for M3.** Section 6 reads as though full-speed USB has
    lots of headroom over CD-DA. It does not: the hard ceiling for FS bulk is
    19 x 64 B x 1000 frames/s = 1.216 MB/s, and real TinyUSB BOT throughput
    usually lands 600-900 kB/s, so 4x (705.6 kB/s) sits inside the noise of
@@ -105,18 +138,17 @@ of a duplicated constant.
    so the 46.6 s ring fills in about 47 s of wall time, which is ample
    anti-skip. Treat 4x as a bonus and do not let M3 block on it.
 
-### What a human needs to do next
+### There is no audio yet, and that is expected
 
-1. Set both SW5 switches to UART and attach the debug probe. Open the console
-   at 115200 baud.
-2. Flash `rp2350_media_dev/build/psram_test.uf2` (hold BOOTSEL, copy to the
-   RPI-RP2350 drive). The picotool fetched by the build was compiled without
-   USB support, so `picotool load` is not available here.
-3. Expect a banner reporting `sys clock : 152400 kHz`, `PSRAM : available,
-   8192 KiB, runtime CS GPIO47`, `PSRAM retune : ok`, then a pattern test over
-   8040 KiB, a `cd_ring` smoke test, and `M0 PASS`.
-4. Record the measured write and read kB/s here. Anything near 20-35 MB/s is
-   in the expected range for quad PSRAM at 76.2 MHz through the XIP cache.
-5. If `PSRAM retune` fails or the pattern test reports mismatches, that is
-   open item 2 or 3 above, not a code bug to chase blindly -- say which line
-   failed.
+M0 produces **no sound at all**. Nothing in the firmware drives GPIO9/10/11:
+`hardware_pio` and `hardware_dma` are not even linked, and no code calls
+`gpio_set_function()` on those pins, so they sit at their power-on default of
+SIO input with no drive. The DAC therefore sees no BCK, no LRCK and no DIN.
+
+The `I2S pins : DATA GPIO9, BCLK GPIO10, LRCLK GPIO11` line in the banner is
+a report of the planned assignment read out of the board header. It is not
+evidence that anything is driving them.
+
+Audio arrives at **M4**, which is the PIO program plus the DMA ping-pong plus
+a 1 kHz test tone. `cd_audio_sector_to_i2s()` exists and is tested, but it
+only converts bytes in memory; nothing yet carries its output to a pin.
