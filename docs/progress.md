@@ -1955,49 +1955,37 @@ playing: track 4 03:41/03:42  ring 100%  underruns 0/0/0
 playing: track 5 00:00/04:25  ring 100%  underruns 0/0/0
 ```
 
-### The unexplained reset from M2 is reproducible, and it is not random
+### Reset cause is now reported, after a wrong guess about it
 
-Both M5 sessions show the same thing at the top of the log: the banner prints,
-`disc: spinning up...` appears once or twice, and then the board boots again
-from scratch.
+Both M5 logs show the banner printing, `disc: spinning up...`, and then the
+board booting again from scratch. I read that as the board restarting itself at
+the drive's first spin-up -- peak current draw for the whole system -- and
+inferred a brown-out on the shared rail.
 
-```
-> 
-disc: spinning up...
-disc: spinning up...
+**It was the reset button.** There was no fault and no supply problem; the
+pattern in the log was somebody pressing reset between flashes, which looks
+exactly the same from the console as a brown-out does. The guess was built
+on nothing but the ordering of two lines.
 
-
-=== M5: playback ===
-boot      : alive at 150000 kHz; ...
-```
-
-That is a full cold boot, not a hang and not a fault handler -- the clock and
-PSRAM bring-up runs again from the top. It has been on the open-questions list
-since M2 as "the unexplained startup reset". What is new is that it is
-*reproducible*, and that it happens at a specific moment: **the drive's first
-spin-up**, which is the moment of peak current draw in the whole system.
-
-That points at the supply rather than the firmware, and the RP2350 can simply
-be asked. `POWMAN_CHIP_RESET` carries sticky status bits for the last reset:
+Which is the argument for the change made anyway: `POWMAN_CHIP_RESET` carries
+sticky status bits for the last reset, and the RP2350 could have been asked
+instead of inferred. `media_reset_cause()` in `board_init.c` decodes them --
 `HAD_BOR` (brown-out detector), `HAD_GLITCH_DETECT` (supply glitch),
-`HAD_POR` (power-on), `HAD_RUN_LOW` (reset pin), plus watchdog and debugger
-causes. `media_reset_cause()` in `board_init.c` decodes them, and
-`media_stdio_early()` now prints the result as the first line of every
-target's output, before the banner:
+`HAD_RUN_LOW` (the reset pin), `HAD_POR` (power-on), plus the watchdog and
+debugger causes -- and `media_stdio_early()` prints it as the first line of
+every target, before the banner:
 
 ```
-reset     : power-on  (CHIP_RESET 00010000)
+reset     : RUN pin pulled low (reset button)  (CHIP_RESET 00040000)
 ```
 
-This matters because a brown-out and a firmware fault look identical from the
-console and have nothing in common as fixes -- one is the power supply, the
-other is the code. Guessing which, for four milestones, has been a waste. The
-next boot after a drive-insertion reset will say which it is.
+A brown-out, a watchdog timeout, a debugger reset and a finger on the button
+are all identical from the console and have nothing in common as fixes. Now
+none of them has to be guessed at.
 
-If it reads `BROWN-OUT`, the fix is hardware: the drive's spin-up surge is
-pulling the shared rail down, and it needs its own supply or a powered hub.
-Nothing in firmware can fix that, but M8's "survives disc eject, drive unplug
-and replug" will need to know it is happening.
+**The M2 startup reset remains unexplained**, and is still on the open
+questions list. It is a separate event from these, it has not been seen since,
+and if it recurs the boot line will name it.
 
 ### Noted for M7: the console echoes into the status line
 
