@@ -1,0 +1,39 @@
+/*
+ * Shared board bring-up: the system clock and the PSRAM retune that must
+ * follow it. Used by every milestone firmware so the sequence cannot drift
+ * between them.
+ */
+#ifndef BOARD_INIT_H
+#define BOARD_INIT_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* 152.4 MHz: VCO 1524 MHz (12 MHz x 127), post dividers 5 and 2.
+ * Chosen so that an integer PIO divider of 27, at 2 cycles per BCLK, gives
+ * BCLK 2.8222 MHz and fs 44,097.2 Hz (-63 ppm of 44.1 kHz). An integer
+ * divider keeps BCLK free of fractional-divider jitter, which matters because
+ * the PCM5102A recovers its clocks from BCK with no MCLK (its SCK pin is tied
+ * to GND, selecting the internal PLL).
+ * See docs/project_proposal.md section 7. */
+#define MEDIA_SYS_CLOCK_VCO_HZ   (1524 * 1000000u)
+#define MEDIA_SYS_CLOCK_POSTDIV1 5
+#define MEDIA_SYS_CLOCK_POSTDIV2 2
+#define MEDIA_SYS_CLOCK_HZ \
+    (MEDIA_SYS_CLOCK_VCO_HZ / (MEDIA_SYS_CLOCK_POSTDIV1 * MEDIA_SYS_CLOCK_POSTDIV2))
+
+/*
+ * Raise the system clock to MEDIA_SYS_CLOCK_HZ and retune the PSRAM timing
+ * for it. Returns true if PSRAM came back up.
+ *
+ * Call this first in main(), before stdio_init_all() -- the UART divisors come
+ * from clk_peri, which set_sys_clock_pll() also reconfigures -- and before
+ * launching core 1, because psram_reinitialize() goes through
+ * flash_start_xip() and no flash or PSRAM access may be in flight.
+ *
+ * clk_usb comes from pll_usb and is untouched, so USB host operation is
+ * unaffected by the clk_sys change.
+ */
+bool media_init_clock_and_psram(void);
+
+#endif

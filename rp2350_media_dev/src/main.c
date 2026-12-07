@@ -15,40 +15,15 @@
 #include "hardware/sync.h"
 #include "hardware/xip_cache.h"
 
+#include "board_init.h"
 #include "cd_audio.h"
 #include "cd_msf.h"
 #include "cd_ring.h"
-
-/* 152.4 MHz: VCO 1524 MHz (12 MHz x 127), post dividers 5 and 2.
- * Chosen so that an integer PIO divider of 27, at 2 cycles per BCLK, gives
- * BCLK 2.8222 MHz and fs 44,097.2 Hz (-63 ppm of 44.1 kHz). An integer
- * divider keeps BCLK free of fractional-divider jitter, which matters because
- * the PCM5102A recovers its clocks from BCLK with no MCLK (its SCK pin is
- * tied to GND, selecting the internal PLL).
- * See docs/project_proposal.md section 7. */
-#define SYS_CLOCK_VCO_HZ   (1524 * MHZ)
-#define SYS_CLOCK_POSTDIV1 5
-#define SYS_CLOCK_POSTDIV2 2
 
 /* Position-dependent so that an over-reported PSRAM size, which would alias
  * high addresses onto low ones, fails verification instead of passing. */
 static inline uint32_t pattern_for(uint32_t word_index) {
     return (word_index * 2654435761u) ^ 0xa5a5a5a5u;
-}
-
-static bool psram_retune_for_current_clock(void) {
-    /* Both calls must happen with interrupts off and before core 1 is
-     * launched: psram_reinitialize() goes through flash_start_xip(), so no
-     * flash or PSRAM access may be in flight. */
-    uint32_t ints = save_and_disable_interrupts();
-    int rc = psram_configure_params(PICO_DEFAULT_PSRAM_MAX_FREQ,
-                                    PICO_DEFAULT_PSRAM_MAX_SELECT,
-                                    PICO_DEFAULT_PSRAM_MIN_DESELECT);
-    if (rc == PICO_OK) {
-        rc = psram_reinitialize();
-    }
-    restore_interrupts(ints);
-    return rc == PICO_OK;
 }
 
 static void report_environment(void) {
@@ -59,7 +34,7 @@ static void report_environment(void) {
     printf("board          : %s\n", PICO_BOARD);
     printf("sys clock      : %u kHz (target %u kHz)\n",
            (unsigned)(clock_get_hz(clk_sys) / 1000u),
-           (unsigned)(SYS_CLOCK_VCO_HZ / (SYS_CLOCK_POSTDIV1 * SYS_CLOCK_POSTDIV2) / 1000u));
+           (unsigned)(MEDIA_SYS_CLOCK_HZ / 1000u));
     printf("flash          : %u KiB (assumed)\n", (unsigned)(PICO_FLASH_SIZE_BYTES / 1024u));
     printf("PSRAM CS pin   : GPIO%d\n", PICO_PSRAM_CS_PIN);
     printf("PSRAM          : %s", psram_is_available() ? "available" : "NOT AVAILABLE");
@@ -213,8 +188,7 @@ static uint32_t cd_ring_smoke_test(void) {
 int main(void) {
     /* Clock first, then retune PSRAM for it, then open the console: the UART
      * divisors are derived from clk_peri, so stdio must come after the change. */
-    set_sys_clock_pll(SYS_CLOCK_VCO_HZ, SYS_CLOCK_POSTDIV1, SYS_CLOCK_POSTDIV2);
-    bool psram_retuned = psram_retune_for_current_clock();
+    bool psram_retuned = media_init_clock_and_psram();
 
     stdio_init_all();
     sleep_ms(200); /* let the probe's UART settle before the banner */

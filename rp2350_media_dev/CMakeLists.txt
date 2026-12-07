@@ -26,8 +26,10 @@ set(CD_PURE_SOURCES
     src/cd_msf.c
 )
 
+# ---- M0: PSRAM fill / verify / throughput -------------------------------
 add_executable(psram_test
     src/main.c
+    src/board_init.c
     src/cd_ring.c
     ${CD_PURE_SOURCES}
 )
@@ -42,10 +44,31 @@ target_link_libraries(psram_test
 )
 
 target_compile_options(psram_test PRIVATE -Wall -Wextra)
-
-# Console on UART0 to the debug probe. No USB serial: the native USB port is
-# reserved for host mode (docs/project_proposal.md section 9).
-pico_enable_stdio_uart(psram_test 1)
-pico_enable_stdio_usb(psram_test 0)
-
 pico_add_extra_outputs(psram_test)
+
+# ---- M1: USB host enumeration -------------------------------------------
+add_executable(usb_enum
+    src/usb_enum.c
+    src/board_init.c
+)
+
+# src/ also holds tusb_config.h, which TinyUSB includes by name.
+target_include_directories(usb_enum PRIVATE src)
+
+target_link_libraries(usb_enum
+    pico_stdlib
+    tinyusb_host
+    hardware_psram
+    hardware_clocks
+)
+
+target_compile_options(usb_enum PRIVATE -Wall -Wextra)
+pico_add_extra_outputs(usb_enum)
+
+# ---- stdio: UART0 to the debug probe for every target -------------------
+# No USB serial anywhere: the native USB port is the host port
+# (docs/project_proposal.md section 9).
+foreach(TGT psram_test usb_enum)
+    pico_enable_stdio_uart(${TGT} 1)
+    pico_enable_stdio_usb(${TGT} 0)
+endforeach()

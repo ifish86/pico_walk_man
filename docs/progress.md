@@ -152,3 +152,78 @@ evidence that anything is driving them.
 Audio arrives at **M4**, which is the PIO program plus the DMA ping-pong plus
 a 1 kHz test tone. `cd_audio_sector_to_i2s()` exists and is tested, but it
 only converts bytes in memory; nothing yet carries its output to a pin.
+
+## M1 -- USB host enumeration
+
+Status: **builds clean; hardware run pending.**
+
+### What exists
+
+```
+src/tusb_config.h    TinyUSB host config: MSC on, hub on, full speed
+src/usb_enum.c       the M1 probe firmware
+src/board_init.[ch]  clock + PSRAM retune, shared with M0 so they cannot drift
+```
+
+New CMake target `usb_enum` alongside `psram_test`; both get UART0 stdio from
+one `foreach` so no target can accidentally end up on USB serial.
+
+TinyUSB 0.18.0 as bundled with SDK 2.3.1. `CFG_TUSB_MCU=OPT_MCU_RP2040` and
+`CFG_TUSB_OS=OPT_OS_PICO` arrive as compile definitions from the SDK's
+tinyusb family CMake, so `tusb_config.h` only defaults them. The RP2350 uses
+the same USB controller as the RP2040, so `hcd_rp2040.c` is the host driver;
+confirmed linked (`hcd_init`, `msch_open`, `tuh_msc_inquiry` all present in
+the ELF).
+
+### Design note: the interface table does not come from the MSC driver
+
+Section 6 warns that some optical drives report interface subclass **0x02**
+(SFF-8020i / MMC, ATAPI) rather than **0x06** (SCSI transparent). Reading
+`msch_open()` in the bundled TinyUSB confirms the concern is real:
+
+```c
+TU_VERIFY (MSC_SUBCLASS_SCSI == desc_itf->bInterfaceSubClass &&
+           MSC_PROTOCOL_BOT  == desc_itf->bInterfaceProtocol);
+```
+
+A drive that trips that check never reaches `tuh_msc_mount_cb()`. A probe
+built on the MSC driver would therefore print nothing at all and say nothing
+about why. So `usb_enum.c` walks the configuration descriptor itself with
+`tuh_descriptor_get_configuration_sync()` and prints every interface and
+endpoint, then states explicitly whether TinyUSB will accept or reject the
+device. That answer arrives whether or not the class driver likes the drive.
+
+There is also a 5 s grace timer: if a device enumerates but MSC never mounts,
+the firmware explains that TinyUSB's mount chain (INQUIRY, TEST UNIT READY,
+READ CAPACITY) legitimately fails with no disc or an audio CD, so a failed
+mount is not necessarily a fault. M3 will issue READ CD through
+`tuh_msc_scsi_command()`, which does not depend on the mount succeeding.
+
+### What a human needs to do next
+
+1. SW5 switches to UART, debug probe attached, console at 115200.
+2. Flash `rp2350_media_dev/build/usb_enum.uf2`.
+3. The banner should report `USB mux : GPIO39 driven high = USB-A host port
+   (J2)` and `USB host started`. The mux is driven **before** `tuh_init()`;
+   its 5k1 pulldown means the power-on default is the USB-C device port, so
+   getting this order wrong enumerates the wrong bus.
+4. Plug the test DVD drive into the USB-A socket. Expect a `device N
+   attached` block with speed, VID/PID, manufacturer/product/serial, the
+   interface table, and the accept/reject verdict. If the drive mounts, an
+   `MSC mounted` block follows with READ CAPACITY and the INQUIRY strings.
+5. **Record the VID/PID and the INQUIRY vendor/product here**, per the
+   section 11 decision to note the test drive's identity.
+6. Unplug and replug to confirm `device N removed` and re-enumeration.
+
+What the possible outcomes mean:
+
+- **Interface table + INQUIRY both print** -- M1 is met outright.
+- **Table prints, verdict says REJECT** -- M1's observable criteria are met,
+  and we have the answer section 6 was asking for: `msch_open()` needs
+  patching or wrapping before M3. Not a bug in our code.
+- **Table prints, mount times out, verdict says accept** -- almost certainly
+  READ CAPACITY failing on an audio CD or an empty tray. Try again with a
+  data CD to tell the two apart.
+- **Nothing at all on plug-in** -- suspect VBUS before firmware. Section 9:
+  the USB-A rail sits behind a Schottky at about 4.6 V with no current limit,
+  and a bus-powered drive can draw around 1 A at spin-up. Try a powered hub.
