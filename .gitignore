@@ -14,3 +14,11 @@ rp2350_media_dev/tests/test_*
 .idea/
 *.swp
 .DS_Store
+
+# Audio rips used as test references. Large, and they are commercial
+# recordings -- they belong on disk next to the repo, not inside it.
+# tools/cdcmp.py takes the path as an argument for exactly this reason.
+linux_rips/
+*.wav
+*.flac
+*:Zone.Identifier

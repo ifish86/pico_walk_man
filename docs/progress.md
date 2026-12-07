@@ -1307,3 +1307,93 @@ not met yet, and section 10 says one milestone at a time.
 - [ ] a full track read to completion
 - [ ] `tools/cdcmp.py` against a known rip
 - [ ] the retry, isolation and silence-substitution paths remain untested
+
+### M3 fourth hardware run: full track, and the bytes match an independent rip
+
+```
+board   read 1 (18837 sectors, 44304624 bytes)  ->  CRC32 f5856720
+host    cdparanoia track01.wav, PCM payload     ->  CRC32 f5856720
+```
+
+**Identical over the whole track.** 44,304,624 bytes, 18,837 sectors,
+bit for bit the same as a rip made by different software on a different USB
+stack. Nothing in the read path -- READ CD, the EPX bulk transfers, the data
+toggle, the PSRAM ring, the CRC itself -- alters a single byte.
+
+The rip corroborates the TOC too, independently of our READ TOC parse: its
+PCM payload is 44,304,624 bytes, which is exactly 18,837 sectors, which is
+exactly the track length M2 reported. 4:11.16 against the TOC's 04:11.
+
+Run quality: 1178 commands, 0 retries, 0 bad sectors, 0 short transfers,
+pushed == popped == 18837, 0 drops, 0 underruns, ring level 0 throughout,
+0 EPX conflicts across the whole read. The one conflict since boot is still
+the single spin-up event analysed above.
+
+#### 852 kB/s, 4.8x -- and `SET CD SPEED` was the thing holding it back
+
+| Run | Command | Rate |
+|---|---|---|
+| Stock port | -- | 54.6 kB/s (0.3x) |
+| Patched | `speed 2` | 461 kB/s (2.6x) |
+| Patched | `speed 4` | 483 kB/s (2.7x) |
+| Patched | **no speed command** | **852 kB/s (4.8x)** |
+
+This is not the spin-up ramp flattering the average. At 22 s elapsed -- the
+point where the two earlier runs were stopped -- this run was already
+reporting 810 kB/s against their 461 and 483. **Our own `SET CD SPEED` call
+was capping the drive.** It is a ceiling, not a target, and the drive's
+default is to go as fast as it can.
+
+Worth remembering for M6: issue `SET CD SPEED` only when a cap is actually
+wanted, for drive noise or power draw, and never as a way to ask for speed.
+There is a real argument for capping it in the finished player -- a drive
+howling at 4.8x inside a case is not what a CD player should sound like --
+but that is a deliberate trade against buffer fill rate, to be made with
+the I2S path running.
+
+The rate climbed steadily through the track, 582 -> 851 kB/s, which is
+ordinary CAV behaviour: the outer sectors pass the head faster, so the
+instantaneous rate at the end of the track is higher than the 852 average.
+
+With 4.8x against a 1x drain, the ring gains 3.8x net and fills its 3499
+sectors (46.6 s of audio) from empty in about 12 s.
+
+#### A dump near LBA 0 cannot verify alignment
+
+Track 1 opens with 437.8 ms of digital silence -- 77,236 bytes before the
+first nonzero sample, so LBA 0 through 31 are pure zeros. Measured from the
+rip:
+
+```
+LBA   peak   nonzero  distinct  CRC32 of 16 sectors
+    0      0     0.0%        1  74d9e17b  <-- unusable, silence
+   16      0     0.0%        1  74d9e17b  <-- unusable, silence
+   32  11305    93.9%     6977  a9940177
+   50  18542   100.0%     9666  e1235608
+ 1000   9153   100.0%     8984  c4413c86
+```
+
+`cdcmp.py` aligns by searching for the dump's bytes in the reference, so a
+dump of 37,632 zero bytes matches at the first offset it tries and reports a
+meaningless MATCH. The default `dump <lba>` with a small LBA is exactly the
+wrong thing to reach for on this disc.
+
+Use **`dump 1000 16`**, which lands in dense audio: 8984 distinct sample
+values across the 16 sectors, reference CRC32 `c4413c86`.
+
+Also expect the alignment search to report offset 0, since the rip was made
+with the same physical drive -- cdparanoia applies no read-offset correction
+of its own, so both sides see the drive's native alignment. A rip from a
+different drive would land somewhere in the usual -700..+1200 sample range,
+which is what the search is there for.
+
+#### M3 acceptance
+
+- [x] reads a full track into the ring with READ CD
+- [x] console reports throughput, retries and errors
+- [x] **bytes verified against an independent cdparanoia rip, whole track**
+- [ ] `tools/cdcmp.py` run against real hardware output -- the comparison is
+      done and stronger than the criterion asks, but the tool itself has only
+      been exercised against synthesised dumps
+- [ ] the retry, isolation and silence-substitution paths remain untested,
+      since nothing has gone wrong on this disc
