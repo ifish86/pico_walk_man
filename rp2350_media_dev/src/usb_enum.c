@@ -13,23 +13,29 @@
  * tuh_msc_mount_cb(), so a probe built on the MSC driver would print nothing
  * at all and tell us nothing about why.
  *
- * IMPORTANT -- why the callbacks only enqueue events:
+ * IMPORTANT -- two separate ordering hazards, with two separate fixes:
  *
- * tuh_descriptor_get_*_sync() pumps the USB stack internally while it waits.
- * So any TinyUSB callback invoked from inside one of those calls runs
- * *reentrantly*, nested inside whatever callback is already executing. With
- * CFG_TUH_MSC enabled that happens on every mount: the MSC driver finishes
- * its INQUIRY / TEST UNIT READY / READ CAPACITY chain while tuh_mount_cb() is
- * still blocked fetching string descriptors, so tuh_msc_mount_cb() fires in
- * the middle of it. That scrambles the console output and, worse, lets state
- * writes land out of order -- an earlier version of this file re-armed a
- * "mount timed out" timer *after* the mount had already been reported,
- * producing a spurious warning about a drive that had mounted perfectly.
+ * 1. tuh_msc_mount_cb() ALWAYS fires before tuh_mount_cb(). This is
+ *    TinyUSB's construction, not a race. msc_host.c calls tuh_msc_mount_cb()
+ *    at the end of its READ CAPACITY handler and only then calls
+ *    usbh_driver_set_config_complete(); usbh.c invokes tuh_mount_cb() just
+ *    once, after *all* interfaces are configured (usbh.c: "all interface are
+ *    configured" -> tuh_mount_cb). So any state machine that assumes attach
+ *    precedes class mount is wrong. Here the MSC report is deferred until the
+ *    device report has been printed, and the mount-timeout timer is armed
+ *    from tuh_msc_mounted() rather than from event order.
  *
- * So: callbacks do nothing but push an event. All printing and every blocking
- * descriptor fetch happens in the main loop, which drains one event to
- * completion before starting the next. Reentrant callbacks can still fire
- * during a drain, but all they do is enqueue, so ordering holds.
+ * 2. tuh_descriptor_get_*_sync() pumps the USB stack while it waits, so a
+ *    callback that becomes ready during the wait runs *reentrantly*, nested
+ *    inside the callback already executing. That is what used to drop the
+ *    INQUIRY lines into the middle of the device report, between
+ *    "manufacturer" and "product".
+ *
+ * The event queue fixes (2): callbacks do nothing but push an event, and all
+ * printing and every blocking descriptor fetch happens in the main loop,
+ * which drains one event to completion before starting the next. Reentrant
+ * callbacks can still fire during a drain, but all they can do is enqueue.
+ * It cannot fix (1), because there the event order is simply the truth.
  *
  * Console is UART0 via the debug probe; there is no USB serial because the
  * native USB port is the host port.
@@ -107,6 +113,17 @@ static uint8_t  pending_daddr;    /* enumerated, MSC not mounted yet; 0 = none *
 static uint32_t pending_since_ms;
 static bool     pending_reported;
 static uint8_t  msc_daddr;        /* 0 = nothing mounted */
+
+/* Addresses run 1..CFG_TUH_DEVICE_MAX. Because tuh_msc_mount_cb() precedes
+ * tuh_mount_cb(), the MSC report usually has to wait for the device report
+ * that logically comes first. */
+#define MAX_DADDR (CFG_TUH_DEVICE_MAX + 1)
+static bool dev_reported[MAX_DADDR];
+static bool msc_report_waiting[MAX_DADDR];
+
+static bool daddr_valid(uint8_t daddr) {
+    return daddr > 0 && daddr < MAX_DADDR;
+}
 
 /* The INQUIRY response is filled by the USB controller, so it must outlive
  * the call and be aligned. One drive at a time is all this probe expects. */
@@ -460,9 +477,23 @@ int main(void) {
             switch (ev.type) {
                 case EV_ATTACH:
                     report_device(ev.daddr);
-                    pending_daddr = ev.daddr;
-                    pending_since_ms = to_ms_since_boot(get_absolute_time());
-                    pending_reported = false;
+                    if (daddr_valid(ev.daddr)) {
+                        dev_reported[ev.daddr] = true;
+                        /* The class mount fired first, as it always does, so
+                         * print its report now that the device report is out. */
+                        if (msc_report_waiting[ev.daddr]) {
+                            msc_report_waiting[ev.daddr] = false;
+                            report_msc_mount(ev.daddr);
+                        }
+                    }
+                    /* Ask the driver rather than inferring from event order:
+                     * tuh_msc_mount_cb() has already run by this point if it
+                     * is going to run at all. */
+                    if (!tuh_msc_mounted(ev.daddr)) {
+                        pending_daddr = ev.daddr;
+                        pending_since_ms = to_ms_since_boot(get_absolute_time());
+                        pending_reported = false;
+                    }
                     break;
 
                 case EV_DETACH:
@@ -474,13 +505,24 @@ int main(void) {
                     if (msc_daddr == ev.daddr) {
                         msc_daddr = 0;
                     }
+                    if (daddr_valid(ev.daddr)) {
+                        dev_reported[ev.daddr] = false;
+                        msc_report_waiting[ev.daddr] = false;
+                    }
                     break;
 
                 case EV_MSC_MOUNT:
-                    report_msc_mount(ev.daddr);
                     msc_daddr = ev.daddr;
                     if (pending_daddr == ev.daddr) {
                         pending_daddr = 0; /* mounted, so the timer is moot */
+                    }
+                    /* Normal path: this arrives before EV_ATTACH, so hold the
+                     * report back so the transcript reads in logical order.
+                     * A later media change would land here already reported. */
+                    if (daddr_valid(ev.daddr) && !dev_reported[ev.daddr]) {
+                        msc_report_waiting[ev.daddr] = true;
+                    } else {
+                        report_msc_mount(ev.daddr);
                     }
                     break;
 

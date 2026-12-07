@@ -283,29 +283,70 @@ lines landed in the middle of the device block, between `manufacturer` and
 `product`. A spurious `MSC did not mount within 5 s` warning then appeared
 about a drive that had mounted several seconds earlier.
 
-One root cause for both. **`tuh_descriptor_get_*_sync()` pumps the USB stack
-while it waits**, so any callback that becomes ready during the wait runs
-*reentrantly*, nested inside the callback already executing. With
-`CFG_TUH_MSC` enabled that happens on every mount: the MSC driver completes
-its own INQUIRY / TEST UNIT READY / READ CAPACITY chain while `tuh_mount_cb()`
-is still blocked fetching string descriptors, so `tuh_msc_mount_cb()` fires
-mid-way through it.
+**My first diagnosis was wrong on the main point, and the first fix only
+cured half of it.** Recording both, because the wrong explanation was
+plausible and the right one is a TinyUSB contract worth knowing.
 
-The scrambled output was the visible half. The ordering bug was the real one:
-the nested `tuh_msc_mount_cb()` set `pending_daddr = 0`, and then the
-outer `tuh_mount_cb()` ran to completion and set `pending_daddr = daddr`,
-re-arming a timer that the mount should have cancelled. State writes from the
-outer callback landed *after* the inner callback's, which is exactly the
-hazard reentrancy creates.
+There are two independent hazards here.
 
-The fix is structural, not a patch: **TinyUSB callbacks now do nothing but
-push an event onto a queue.** All printing and every blocking descriptor fetch
-happens in the main loop, which drains one event to completion before starting
-the next. Reentrant callbacks still fire during a drain, but all they can do is
-enqueue, so both ordering and output stay correct. This is also the shape the
-M5 player state machine wants, so it is not throwaway scaffolding.
+**Hazard 1: `tuh_msc_mount_cb()` always fires before `tuh_mount_cb()`.** Not
+a race, not reentrancy -- it is how TinyUSB is built. `msc_host.c` calls
+`tuh_msc_mount_cb()` at the end of its READ CAPACITY handler and only then
+calls `usbh_driver_set_config_complete()`:
 
-Two smaller fixes went in alongside:
+```c
+p_msc->mounted = true;
+if (tuh_msc_mount_cb) { tuh_msc_mount_cb(dev_addr); }   // msc_host.c:501
+usbh_driver_set_config_complete(dev_addr, p_msc->itf_num);
+```
+
+and `usbh.c` invokes `tuh_mount_cb()` exactly once, only after *every*
+interface is configured:
+
+```c
+// all interface are configured
+if (itf_num == CFG_TUH_INTERFACE_MAX) {
+  enum_full_complete();
+  ...
+  if (tuh_mount_cb) tuh_mount_cb(dev_addr);             // usbh.c:1764
+```
+
+So the class mount genuinely precedes the device mount. Any state machine
+assuming the opposite is wrong. Mine was: `EV_MSC_MOUNT` was drained first and
+found `pending_daddr == 0`, so it cleared nothing; `EV_ATTACH` then armed the
+timeout, and nothing was left to cancel it. Hence a `MSC did not mount within
+5 s` warning about a drive that had mounted before the attach was even
+reported. The event queue faithfully preserved that order, which is why the
+first fix changed nothing about it.
+
+**Hazard 2: `tuh_descriptor_get_*_sync()` pumps the USB stack while it
+waits**, so a callback that becomes ready during the wait runs *reentrantly*,
+nested inside the callback already running. This is real, and it is what used
+to drop the INQUIRY lines into the middle of the device report, between
+`manufacturer` and `product`.
+
+**The event queue fixed hazard 2 and only hazard 2.** Callbacks now do nothing
+but push an event; all printing and every blocking descriptor fetch happens in
+the main loop, which drains one event to completion before starting the next.
+Reentrant callbacks still fire mid-drain but can only enqueue. The INQUIRY
+block now appears cleanly after the interface table, as intended. Keep this
+structure: it is correct, and it is the shape M5's player state machine wants.
+
+**Hazard 1 needed a different fix**, because there the event order is simply
+the truth and no amount of queueing changes it:
+
+- The mount-timeout timer is now armed from `tuh_msc_mounted(daddr)` rather
+  than inferred from which event arrived first. That is authoritative and
+  order-independent.
+- The MSC report is *deferred*: `EV_MSC_MOUNT` records that it happened and
+  holds the report until the device report has been printed, so the transcript
+  reads in logical order. A later mount on an already-reported device, such as
+  a media change, prints immediately instead.
+
+The lesson worth carrying into M2 and M3: **do not infer ordering between
+TinyUSB's device-level and class-level callbacks. Ask the driver.**
+
+### Smaller fixes alongside
 
 - `tuh_msc_get_maxlun()` returns a LUN **count**, not a highest index --
   `msch_open()` sets `max_lun = GET_MAX_LUN response + 1`, and 1 on STALL. The
@@ -316,11 +357,18 @@ Two smaller fixes went in alongside:
   `tuh_msc_complete_cb` hook**. `msc_host.c` guards the call with
   `if (p_msc->complete_cb)`, so passing NULL silently reports nothing at all.
   The completion callback must always be passed explicitly.
+- `bMaxPower` reporting: see the VBUS notes above. The field is 2 mA units in
+  a `uint8_t`, so 510 mA is the USB 2.0 ceiling.
 
 ### What a human needs to do next
 
-Re-flash `rp2350_media_dev/build/usb_enum.uf2` and plug the drive in again.
-Expect the same data, but in order: `device N attached` complete with its
-interface table and verdict, *then* `MSC mounted` with the capacity lines,
-*then* the INQUIRY block and `M1 COMPLETE`. No `MSC did not mount` warning
-should appear at all. If the ordering is clean, M1 is closed.
+Re-flash `rp2350_media_dev/build/usb_enum.uf2` and plug the drive in. Expect,
+in this order and with no timeout warning at all:
+
+1. `device 1 attached` with speed, VID/PID, strings, declared power, the
+   interface table, and the accept verdict.
+2. `MSC mounted (device 1)` with the LUN count and capacity lines.
+3. The INQUIRY block and `M1 COMPLETE`.
+
+If that ordering holds and no spurious warning appears, M1 is closed and the
+acceptance criteria are met with correct output to match.
