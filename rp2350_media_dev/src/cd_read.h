@@ -1,0 +1,84 @@
+/*
+ * READ CD chunk planning and retry policy. Pure C -- no SDK dependencies,
+ * host-testable.
+ *
+ * ---------------------------------------------------------------------------
+ * The 27-sector ceiling, and why it is a hard limit rather than a preference
+ * ---------------------------------------------------------------------------
+ *
+ * msc_host.c stages the data phase like this:
+ *
+ *   TU_ASSERT(usbh_edpt_xfer(dev_addr, ep_data, p_msc->buffer,
+ *                            (uint16_t) cbw->total_bytes));
+ *
+ * msc_cbw_t::total_bytes is a uint32_t and that cast is unchecked. The RP2040
+ * HCD underneath is uint16_t throughout as well (hw_endpoint_xfer_start takes
+ * uint16_t total_len; remaining_len and xferred_len are both uint16_t).
+ *
+ * So a request for more than 65535 bytes does not fail -- it silently
+ * truncates. Asking for 28 sectors (65856 bytes) transfers 65856 - 65536 =
+ * 320 bytes: the drive sends the full amount because its CBW said so, the
+ * host accepts a fraction, and the bulk endpoint is left desynchronised with
+ * no error reported anywhere. That failure mode is silent, data-corrupting,
+ * and miserable to diagnose from the symptom.
+ *
+ * 27 * 2352 = 63504 <= 65535. 28 * 2352 = 65856 > 65535. Hence the ceiling,
+ * and hence the _Static_assert below, so a future edit to the default cannot
+ * reintroduce the problem quietly.
+ */
+#ifndef CD_READ_H
+#define CD_READ_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "cd_audio.h" /* CD_SECTOR_BYTES */
+
+/* The largest single bulk transfer the stack can describe without truncating.
+ * Not a tuning parameter: see the header comment. */
+#define CD_READ_MAX_XFER_BYTES 65535u
+
+/* 27 sectors. */
+#define CD_READ_MAX_SECTORS_PER_CMD (CD_READ_MAX_XFER_BYTES / CD_SECTOR_BYTES)
+
+/* Default request size. Well under the ceiling, and large enough that the
+ * CBW/CSW overhead per command is a rounding error against 16 * 2352 bytes
+ * of payload. Settable from the M3 console so the tradeoff can be measured
+ * rather than assumed. */
+#define CD_READ_DEFAULT_SECTORS_PER_CMD 16
+
+_Static_assert(CD_READ_MAX_SECTORS_PER_CMD * CD_SECTOR_BYTES <= CD_READ_MAX_XFER_BYTES,
+               "READ CD chunk would truncate in msc_host.c's uint16_t cast");
+_Static_assert((CD_READ_MAX_SECTORS_PER_CMD + 1) * CD_SECTOR_BYTES > CD_READ_MAX_XFER_BYTES,
+               "CD_READ_MAX_SECTORS_PER_CMD is not the true maximum");
+_Static_assert(CD_READ_DEFAULT_SECTORS_PER_CMD <= CD_READ_MAX_SECTORS_PER_CMD,
+               "default READ CD chunk exceeds the transfer ceiling");
+
+/* Attempts at a sector before giving up and substituting silence
+ * (docs/project_proposal.md section 6: "retry a few times, then fill the
+ * sector with silence and move on. Log the LBA."). */
+#define CD_READ_MAX_RETRIES 3
+
+/*
+ * How many sectors to ask for next.
+ *
+ * The answer is the smallest of: what is left of the track, what the ring can
+ * accept right now, the caller's preferred chunk, and the hard ceiling above.
+ * Returns 0 when nothing can be read yet, which the caller treats as "wait",
+ * not as an error.
+ */
+uint32_t cd_read_plan_chunk(uint32_t remaining, uint32_t ring_free, uint32_t max_chunk);
+
+/* Throughput in kB/s (1000 bytes) from a byte count and an elapsed time in
+ * milliseconds, computed in integers so no float formatting is needed in
+ * firmware. Returns 0 when ms is 0. */
+uint32_t cd_read_kbps(uint64_t bytes, uint32_t ms);
+
+/* Same, in hundredths of a MB/s, so the console can print "1.23 MB/s" from
+ * integers alone. */
+uint32_t cd_read_mbps_centi(uint64_t bytes, uint32_t ms);
+
+/* Speed in kB/s that SET CD SPEED should request for a given CD multiplier. */
+uint32_t cd_read_speed_kbps(uint32_t multiplier);
+
+#endif

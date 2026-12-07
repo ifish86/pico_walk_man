@@ -27,6 +27,8 @@ set(CD_PURE_SOURCES
     src/cd_cdb.c
     src/cd_toc.c
     src/cd_sense.c
+    src/cd_crc32.c
+    src/cd_read.c
 )
 
 # ---- M0: PSRAM fill / verify / throughput -------------------------------
@@ -92,10 +94,35 @@ target_link_libraries(toc_read
 target_compile_options(toc_read PRIVATE -Wall -Wextra)
 pico_add_extra_outputs(toc_read)
 
+# ---- M3: sector reading -------------------------------------------------
+# disc.c holds the SCSI runner and disc state machine verified in M2, so M3
+# and later milestones build on it rather than on a copy.
+add_executable(sector_read
+    src/sector_read.c
+    src/disc.c
+    src/board_init.c
+    src/cd_ring.c
+    ${CD_PURE_SOURCES}
+)
+
+# src/ also holds tusb_config.h, which TinyUSB includes by name.
+target_include_directories(sector_read PRIVATE src)
+
+target_link_libraries(sector_read
+    pico_stdlib
+    tinyusb_host
+    hardware_psram
+    hardware_clocks
+    hardware_xip_cache
+)
+
+target_compile_options(sector_read PRIVATE -Wall -Wextra)
+pico_add_extra_outputs(sector_read)
+
 # ---- stdio: UART0 to the debug probe for every target -------------------
 # No USB serial anywhere: the native USB port is the host port
 # (docs/project_proposal.md section 9).
-foreach(TGT psram_test usb_enum toc_read)
+foreach(TGT psram_test usb_enum toc_read sector_read)
     pico_enable_stdio_uart(${TGT} 1)
     pico_enable_stdio_usb(${TGT} 0)
 endforeach()

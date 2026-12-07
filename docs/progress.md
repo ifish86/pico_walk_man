@@ -722,3 +722,188 @@ The spin-up path already had its own 2 s rate limit and was unaffected.
 
 **M2 is closed.** Carried forward to M3: the TinyUSB retry loop (see below),
 the unreachable `tuh_umount_cb()` path, and the unexplained startup reset.
+
+---
+
+## M3 -- Sector reading
+
+Status: **built, not yet verified on hardware.** Steps below.
+
+Acceptance (section 8): reads a full track into the ring with READ CD; the
+console reports MB/s, retries, and errors; a host-side tool can compare a dump
+with a known rip.
+
+### The finding that constrains everything: a 27-sector hard ceiling
+
+`msc_host.c` stages the data phase like this:
+
+```c
+TU_ASSERT(usbh_edpt_xfer(dev_addr, ep_data, p_msc->buffer,
+                         (uint16_t) cbw->total_bytes));
+```
+
+`msc_cbw_t::total_bytes` is a `uint32_t` and **that cast is unchecked**. The
+RP2040 HCD below it is `uint16_t` throughout as well: `hw_endpoint_xfer_start`
+takes a `uint16_t total_len`, and `remaining_len` and `xferred_len` are both
+`uint16_t`.
+
+So a request for more than 65535 bytes does not fail -- it silently truncates.
+Asking for 28 sectors (65856 bytes) transfers 65856 - 65536 = **320 bytes**:
+the drive sends the full amount because its CBW said so, the host accepts a
+fraction, and the bulk endpoint is left desynchronised with no error reported
+anywhere. Silent, data-corrupting, and nasty to diagnose from the symptom.
+
+27 x 2352 = 63504 <= 65535. 28 x 2352 = 65856 > 65535. Hence
+`CD_READ_MAX_SECTORS_PER_CMD` = 27, enforced three ways so it cannot regress:
+
+- a `_Static_assert` in `cd_read.h` on the default chunk,
+- a second `_Static_assert` that 27 really is the maximum (so the constant
+  cannot drift away from the arithmetic),
+- a runtime refusal in `disc.c`'s `scsi_issue()` for any oversized request,
+  rather than letting it reach the truncating cast.
+
+`test_cd_read.c` sweeps every chunk preference from 0 to 200 and asserts the
+planner can never be talked into a transfer above 65535 bytes.
+
+### Shared disc layer
+
+M2's SCSI runner, disc state machine and TOC cache are now `src/disc.c`, so M3
+builds on verified code instead of a copy. `toc_read.c` (M2's probe) is left
+untouched and still builds; it is superseded rather than maintained, and
+should be deleted once M5's player exists. Its logic lives on in `disc.c`.
+
+`disc.c` adds what M3 needs: an application command slot (`disc_submit()`,
+one command in flight, completion delivered from the main loop so callers
+never run reentrantly) and `disc_set_polling()`, because the background TEST
+UNIT READY poll would otherwise compete for the endpoint with every chunk and
+corrupt the throughput figure M3 exists to measure.
+
+### Two read modes, because they measure different things
+
+| Command | What it does | What it tells you |
+|---|---|---|
+| `read <track>` | streams the whole track, draining as fast as sectors arrive | sustained drive + USB throughput: the MB/s figure |
+| `fill <track>` | reads without draining, stops when the ring is full | "a full track into the ring" literally; exercises the drop counter and the real 3499-sector capacity |
+
+The stand-in consumer drains through `cd_ring_pop_i2s()` -- the real consumer
+path -- so producer -> PSRAM -> consumer is exercised end to end even though
+there is no I2S yet. It runs on core 0 for now; core 1 takes it over in M5.
+
+### Error handling, per section 6
+
+- A failed multi-sector chunk drops to **single-sector reads across that
+  chunk** (`isolate_until_lba`), so one bad sector costs one sector rather
+  than 27.
+- A single sector is retried `CD_READ_MAX_RETRIES` (3) times, then a silent
+  sector is substituted and **the LBA is logged**, exactly as section 6 asks.
+- A short transfer with a good status keeps the whole sectors that did arrive
+  and resumes from there, rather than discarding the lot, then isolates
+  across the remainder.
+- `SET CD SPEED` rejection is handled gracefully: a drive that does not
+  implement it answers ILLEGAL REQUEST, which is reported once and otherwise
+  ignored -- reads still work at whatever speed the drive chooses.
+
+### Host tool: tools/cdcmp.py
+
+The part of M3 that needs explaining is why this is not a `memcmp`.
+
+**No two CD drives agree on where a sector begins.** Each has a fixed read
+offset, commonly between -700 and +1200 samples, and a ripper that corrects
+for it writes a file shifted relative to what READ CD hands us. An exact
+comparison at the nominal byte position therefore fails on a perfectly good
+read. `cdcmp.py` searches a window of sample offsets for the alignment that
+matches and reports the offset it found -- which is a useful number in itself,
+since it characterises the drive.
+
+It also separates two failure modes that are easy to confuse:
+
+- **corrupt capture** (UART dropped a line, hex is malformed, block truncated)
+  -- caught by the dump's own CRC32 and contiguity check, exit 2, and the
+  message blames the capture, not the disc;
+- **genuine mismatch** -- exit 1, with a correlation fallback that
+  distinguishes "nearly identical, a few bad samples" from "uncorrelated,
+  wrong track or wrong disc".
+
+Tested with 26 checks in `tests/test_cdcmp.py` against synthesised dumps in
+the firmware's exact output format: zero offset, +667 and -582 sample offsets,
+`--ref-lba` for a later track, a WAV container with a `LIST` chunk ahead of
+`data`, a single flipped bit, a wrong disc, a corrupted hex line, a dropped
+line, a truncated block, and a dump surrounded by real console noise.
+
+Two bugs found and fixed while writing that test, both of which would have
+mattered:
+
+1. `int.bit_count()` is Python 3.10+; this machine runs 3.9.2, so the
+   correlation fallback crashed with `AttributeError` on exactly the inputs it
+   existed to explain. Replaced with a portable `_popcount`.
+2. In `tests/Makefile` I wrote `python3 ./$$t | tail -1 || fail=1`. A
+   pipeline's exit status is the **last** command's, so that reported success
+   whenever `tail` succeeded -- which is always. A failing tool test would
+   have been silently ignored. Verified the fix by running the suite with a
+   deliberately failing test injected and confirming it reports
+   `HOST TESTS FAILED` with a non-zero exit.
+
+### New pure modules
+
+| Module | What it does | Checks |
+|---|---|---|
+| `cd_crc32.c` | zlib-variant CRC-32, nibble table (64 bytes, not 1 KiB) | 355 |
+| `cd_read.c` | chunk planning, the 27-sector ceiling, throughput arithmetic | 433 |
+
+The CRC variant is chosen so `zlib.crc32()` on the host agrees byte for byte,
+which is what lets a whole-track checksum be verified without sending the
+track over the UART. `test_cd_crc32.c` checks the standard vectors, that
+incremental accumulation across chunks equals one pass (the read loop depends
+on it), and that flipping any single bit in a 2352-byte sector changes the
+result.
+
+Full suite: 3070 + 3548 + 154381 + 76 + 76 + 59 + 355 + 433 + 26, all passing
+via `tests/run_tests.sh`.
+
+### What to do on the board
+
+```bash
+cd rp2350_media_dev && cmake --build build -j8
+```
+
+Flash `build/sector_read.uf2`, console on UART0 at 115200. It is interactive
+now -- `help` lists the commands.
+
+1. Insert a disc and wait for the TOC, as in M2.
+2. `speed 2` -- expect either `drive accepted 2x (352 kB/s)` or a graceful
+   `drive rejected SET CD SPEED`. Both are fine; note which.
+3. `read 1` -- expect progress lines every 2 s, then a report. **The number
+   that matters is `throughput`**: 2x is 352 kB/s. A full 4:11 track is
+   18837 sectors / 44.3 MB, so expect roughly two minutes at 2x.
+4. `stats` -- `drops` should be 0 after a `read`, since the drain keeps up.
+5. `fill 1` -- expect it to stop at `ring full` with the level at 3499.
+6. `chunk 1`, then `read 1` again, and compare the throughput with `chunk 16`.
+   This is the per-command overhead, measured rather than assumed. Worth
+   recording both numbers; M6's buffering policy will want them.
+7. `dump 0 4`, capture the console output to a file, then on the host:
+
+```bash
+python3 tools/cdcmp.py --dump capture.log --ref track01.wav
+```
+
+   Expect `MATCH` plus a drive read offset. A non-zero offset is normal and
+   is a property of the drive.
+
+If throughput comes in far below 176 kB/s (1x), the most likely cause is the
+TinyUSB retry loop still running in the background -- check whether a second
+device is enumerating, and see "Carried forward" below.
+
+### Carried forward
+
+- The TinyUSB TUR/REQUEST SENSE retry loop is **still unfixed** and now
+  matters more: M3 streams continuously, and that loop burns bus bandwidth
+  whenever a drive sits without a disc. `disc_set_polling(false)` stops *our*
+  poll during a read but cannot stop TinyUSB's. If measured throughput
+  disappoints, this is the first thing to fix, by bounding the retries in
+  `msc_host.c` or by replacing `CFG_TUH_MSC` with our own BOT driver.
+- `tuh_umount_cb()` remains unreachable, so unplug detection still needs its
+  own mechanism for M8. `read_task()` does notice a vanished drive via
+  `disc_present()`, which is a start.
+- The unexplained startup reset from M2 is still unexplained.
+- `toc_read.c` is superseded by `disc.c` + `sector_read.c`; delete it at M5
+  rather than maintaining two copies of the same logic.

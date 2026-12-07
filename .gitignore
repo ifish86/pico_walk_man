@@ -7,6 +7,7 @@ cmake-build-*/
 rp2350_media_dev/tests/test_*
 !rp2350_media_dev/tests/test_*.c
 !rp2350_media_dev/tests/test_*.h
+!rp2350_media_dev/tests/test_*.py
 
 # Editor / OS noise
 .vscode/

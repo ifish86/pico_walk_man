@@ -1,0 +1,559 @@
+/*
+ * disc -- see disc.h. The SCSI runner and disc state machine, verified on
+ * hardware as part of M2.
+ *
+ * ---------------------------------------------------------------------------
+ * Why nothing here waits for tuh_mount_cb() or trusts tuh_msc_mounted()
+ * ---------------------------------------------------------------------------
+ *
+ * With no disc loaded, msc_host.c never finishes enumerating:
+ *
+ *   config_test_unit_ready_complete()  -- TUR failed, so ->
+ *     tuh_msc_request_sense(..., config_request_sense_complete)
+ *   config_request_sense_complete()    -- sense read OK, so ->
+ *     tuh_msc_test_unit_ready(..., config_test_unit_ready_complete)
+ *
+ * an unbounded ping-pong. TinyUSB's own comment concedes it: "During
+ * enumeration, some device fails Test Unit Ready and require a few retries
+ * with Request Sense to start working !! TODO limit number of retries". With
+ * no medium TUR never starts passing and REQUEST SENSE always succeeds, so
+ * neither TU_ASSERT trips, usbh_driver_set_config_complete() is never
+ * reached, and neither tuh_msc_mount_cb() nor tuh_mount_cb() ever fires.
+ *
+ * So the drive is discovered by *trying* it: tuh_msc_scsi_command() needs
+ * only p_msc->configured, which msc_host.c sets when it opens the endpoints,
+ * well before the INQUIRY/TUR chain. The drive is commandable long before it
+ * is "mounted".
+ *
+ * M2 confirmed on hardware that this is not a corner case: on a run that read
+ * a TOC perfectly, tuh_mount_cb() never fired at all. Our poll won the
+ * endpoint claims, TinyUSB's chain hit a failed TU_ASSERT and stopped, and
+ * tuh_msc_mounted() stayed false for the whole session. Contention is safe --
+ * usbh_edpt_claim() is atomic, so the loser just gets `false` back and two
+ * commands can never share msc_host.c's single CBW buffer -- but it does mean
+ * tuh_umount_cb() will not fire either, so unplug detection cannot be built
+ * on it. See docs/progress.md.
+ */
+
+#include <stdio.h>
+#include <string.h>
+
+#include "pico/stdlib.h"
+#include "hardware/gpio.h"
+#include "hardware/sync.h"
+
+#include "tusb.h"
+
+#include "cd_cdb.h"
+#include "cd_msf.h"
+#include "cd_read.h"
+#include "disc.h"
+
+#define POLL_INTERVAL_MS       500
+#define SPINUP_LOG_INTERVAL_MS 2000
+#define SCSI_TIMEOUT_MS        5000
+
+typedef enum {
+    OP_NONE = 0,
+    OP_TUR,
+    OP_SENSE,
+    OP_TOC_HEADER,
+    OP_TOC_FULL,
+    OP_APP /* submitted by a caller through disc_submit() */
+} scsi_op_t;
+
+static const char *op_name(scsi_op_t op) {
+    switch (op) {
+        case OP_NONE:       return "none";
+        case OP_TUR:        return "TEST UNIT READY";
+        case OP_SENSE:      return "REQUEST SENSE";
+        case OP_TOC_HEADER: return "READ TOC (header)";
+        case OP_TOC_FULL:   return "READ TOC";
+        case OP_APP:        return "application command";
+        default:            return "?";
+    }
+}
+
+/* --- Event queue: pushed by TinyUSB callbacks, drained by disc_task() ---
+ *
+ * A callback can run reentrantly, nested inside a stack-pumping call, so
+ * callbacks only enqueue; every decision and every printf happens in the
+ * main loop. */
+
+typedef enum { EV_ATTACH, EV_DETACH, EV_SCSI_DONE } ev_type_t;
+
+typedef struct {
+    ev_type_t type;
+    uint8_t   daddr;
+    uint8_t   op;
+    uint8_t   status;
+    uint32_t  residue;
+} disc_event_t;
+
+#define EV_Q_LEN 16
+static disc_event_t     ev_q[EV_Q_LEN];
+static volatile uint8_t ev_head;
+static volatile uint8_t ev_tail;
+
+static void ev_push_full(ev_type_t type, uint8_t daddr, scsi_op_t op,
+                         uint8_t status, uint32_t residue) {
+    uint8_t next = (uint8_t)((ev_head + 1u) % EV_Q_LEN);
+    if (next == ev_tail) {
+        return; /* full: drop rather than block inside a callback */
+    }
+    ev_q[ev_head].type = type;
+    ev_q[ev_head].daddr = daddr;
+    ev_q[ev_head].op = (uint8_t)op;
+    ev_q[ev_head].status = status;
+    ev_q[ev_head].residue = residue;
+    __dmb();
+    ev_head = next;
+}
+
+static bool ev_pop(disc_event_t *out) {
+    if (ev_tail == ev_head) {
+        return false;
+    }
+    *out = ev_q[ev_tail];
+    __dmb();
+    ev_tail = (uint8_t)((ev_tail + 1u) % EV_Q_LEN);
+    return true;
+}
+
+/* --- State, owned by the main loop --- */
+
+static uint8_t   drive_daddr;
+static scsi_op_t in_flight = OP_NONE;
+static uint32_t  in_flight_since_ms;
+static uint32_t  next_poll_ms;
+static bool      polling_enabled = true;
+
+static disc_done_fn app_done;
+static void        *app_ctx;
+
+static cd_media_status_t disc_state = CD_MEDIA_OTHER_ERROR;
+static bool              disc_state_valid;
+static uint32_t          last_spinup_log_ms;
+
+/* The last sense triple reported, so a steady condition is announced once
+ * rather than twice a second. Keyed on the raw triple, not the
+ * classification, so a genuinely new code still shows even when it
+ * classifies the same way. */
+static uint8_t last_sense[3];
+static bool    last_sense_valid;
+
+static bool     toc_valid;
+static cd_toc_t toc_cache;
+
+static uint8_t  toc_buf[CD_TOC_MAX_BYTES];
+static uint16_t toc_want_bytes;
+
+#define SENSE_BUF_BYTES 18
+static uint8_t sense_buf[SENSE_BUF_BYTES];
+
+/* --- Issuing --- */
+
+static bool scsi_complete_cb(uint8_t daddr, tuh_msc_complete_data_t const *cb_data);
+
+static bool scsi_issue(uint8_t daddr, scsi_op_t op, const uint8_t *cdb, size_t cdb_len,
+                       void *data, uint32_t data_bytes) {
+    msc_cbw_t cbw;
+
+    /* msc_host.c casts total_bytes to uint16_t unchecked, so an oversized
+     * request would silently transfer (bytes & 0xffff) and desynchronise the
+     * endpoint. Refuse instead. See cd_read.h. */
+    if (data_bytes > CD_READ_MAX_XFER_BYTES) {
+        return false;
+    }
+
+    memset(&cbw, 0, sizeof(cbw));
+    cbw.signature   = MSC_CBW_SIGNATURE;
+    cbw.tag         = 0x44495343; /* "DISC" -- echoed back in the CSW */
+    cbw.lun         = 0;
+    cbw.total_bytes = data_bytes;
+    cbw.dir         = TUSB_DIR_IN_MASK;
+    cbw.cmd_len     = (uint8_t)cdb_len;
+    memcpy(cbw.command, cdb, cdb_len);
+
+    if (!tuh_msc_scsi_command(daddr, &cbw, data, scsi_complete_cb, (uintptr_t)op)) {
+        return false;
+    }
+    in_flight = op;
+    in_flight_since_ms = to_ms_since_boot(get_absolute_time());
+    return true;
+}
+
+static bool issue_tur(uint8_t daddr) {
+    uint8_t cdb[16];
+    size_t len = cd_cdb_test_unit_ready(cdb);
+    return scsi_issue(daddr, OP_TUR, cdb, len, NULL, 0);
+}
+
+static bool issue_sense(uint8_t daddr) {
+    uint8_t cdb[16];
+    size_t len = cd_cdb_request_sense(cdb, SENSE_BUF_BYTES);
+    memset(sense_buf, 0, sizeof(sense_buf));
+    return scsi_issue(daddr, OP_SENSE, cdb, len, sense_buf, SENSE_BUF_BYTES);
+}
+
+/* READ TOC is a two-step read: the 4-byte header carries the length of the
+ * whole response, so ask for the header first rather than guessing a size.
+ * Requesting more than the drive wants to send makes some drives stall the
+ * data phase instead of short-transferring it. */
+static bool issue_toc_header(uint8_t daddr) {
+    uint8_t cdb[16];
+    size_t len = cd_cdb_read_toc(cdb, CD_TOC_FORMAT_TOC, 0,
+                                 CD_TOC_HEADER_BYTES, false /* LBA form */);
+    memset(toc_buf, 0, sizeof(toc_buf));
+    return scsi_issue(daddr, OP_TOC_HEADER, cdb, len, toc_buf, CD_TOC_HEADER_BYTES);
+}
+
+static bool issue_toc_full(uint8_t daddr, uint16_t want) {
+    uint8_t cdb[16];
+    size_t len = cd_cdb_read_toc(cdb, CD_TOC_FORMAT_TOC, 0, want, false);
+    memset(toc_buf, 0, sizeof(toc_buf));
+    toc_want_bytes = want;
+    return scsi_issue(daddr, OP_TOC_FULL, cdb, len, toc_buf, want);
+}
+
+/* --- Reporting --- */
+
+static void print_toc(const cd_toc_t *t) {
+    char len_str[8];
+    char total_str[8];
+
+    printf("\n--- disc: %u track%s ---\n", t->count, t->count == 1 ? "" : "s");
+
+    for (uint8_t i = 0; i < t->count; i++) {
+        const cd_track_t *tr = &t->tracks[i];
+        cd_format_mmss(tr->length_sectors, len_str, sizeof(len_str));
+        printf("  track %2u  %-5s  start LBA %7lu  length %7lu sectors  %s\n",
+               tr->number, tr->is_audio ? "audio" : "data",
+               (unsigned long)tr->start_lba, (unsigned long)tr->length_sectors, len_str);
+    }
+
+    if (t->has_leadout) {
+        cd_format_mmss(t->leadout_lba, total_str, sizeof(total_str));
+        printf("  lead-out  start LBA %7lu  (disc runs %s)\n",
+               (unsigned long)t->leadout_lba, total_str);
+    }
+
+    cd_format_mmss(cd_toc_audio_sectors(t), total_str, sizeof(total_str));
+    printf("  %u audio track%s, %s of audio\n",
+           cd_toc_audio_count(t), cd_toc_audio_count(t) == 1 ? "" : "s", total_str);
+
+    if (cd_toc_audio_count(t) != t->count) {
+        printf("  (mixed-mode disc: data tracks will be skipped)\n");
+    }
+    printf("\n");
+}
+
+static void set_disc_state(cd_media_status_t next) {
+    if (disc_state_valid && next == disc_state) {
+        return;
+    }
+
+    bool was_ready = disc_state_valid && disc_state == CD_MEDIA_READY;
+
+    disc_state = next;
+    disc_state_valid = true;
+
+    if (next == CD_MEDIA_READY) {
+        printf("disc: present and ready\n");
+    } else if (was_ready) {
+        printf("disc: removed (%s)\n", cd_media_status_str(next));
+    } else {
+        printf("disc: %s\n", cd_media_status_str(next));
+    }
+
+    if (cd_media_invalidates_toc(next) && toc_valid) {
+        toc_valid = false;
+        printf("disc: cached TOC discarded\n");
+    }
+}
+
+/* --- Completion handling --- */
+
+static void handle_tur_done(uint8_t daddr, uint8_t status) {
+    if (status == MSC_CSW_STATUS_PASSED) {
+        set_disc_state(CD_MEDIA_READY);
+        if (!toc_valid && !issue_toc_header(daddr)) {
+            printf("disc: could not queue READ TOC; will retry\n");
+        }
+        return;
+    }
+    if (!issue_sense(daddr)) {
+        printf("disc: could not queue REQUEST SENSE; will retry\n");
+    }
+}
+
+static void handle_sense_done(uint8_t daddr, uint8_t status) {
+    if (status != MSC_CSW_STATUS_PASSED) {
+        printf("disc: REQUEST SENSE itself failed (CSW %u)\n", status);
+        return;
+    }
+
+    uint8_t key  = (uint8_t)(sense_buf[2] & 0x0fu);
+    uint8_t asc  = sense_buf[12];
+    uint8_t ascq = sense_buf[13];
+
+    cd_media_status_t media = cd_sense_classify(key, asc, ascq);
+
+    bool sense_is_new = !last_sense_valid || last_sense[0] != key ||
+                        last_sense[1] != asc || last_sense[2] != ascq;
+    last_sense[0] = key;
+    last_sense[1] = asc;
+    last_sense[2] = ascq;
+    last_sense_valid = true;
+
+    /* Spin-up is normal and noisy; rate-limit it rather than treating each
+     * "becoming ready" as a state change worth a line. */
+    if (media == CD_MEDIA_BECOMING_READY) {
+        uint32_t now = to_ms_since_boot(get_absolute_time());
+        if (!disc_state_valid || disc_state != CD_MEDIA_BECOMING_READY ||
+            (uint32_t)(now - last_spinup_log_ms) >= SPINUP_LOG_INTERVAL_MS) {
+            printf("disc: spinning up...\n");
+            last_spinup_log_ms = now;
+        }
+        if (!disc_state_valid || disc_state != CD_MEDIA_BECOMING_READY) {
+            disc_state = CD_MEDIA_BECOMING_READY;
+            disc_state_valid = true;
+            if (toc_valid) {
+                toc_valid = false;
+                printf("disc: cached TOC discarded\n");
+            }
+        }
+        return;
+    }
+
+    if (sense_is_new) {
+        printf("disc: sense %02x/%02x/%02x  %s -> %s\n",
+               key, asc, ascq, cd_sense_key_str(key), cd_media_status_str(media));
+    }
+
+    set_disc_state(media);
+
+    /* A medium-changed unit attention is the drive clearing its "something
+     * happened" flag. The disc may well be ready right now, so do not wait a
+     * whole poll interval to find out. */
+    if (media == CD_MEDIA_CHANGED && !issue_tur(daddr)) {
+        printf("disc: could not re-queue TEST UNIT READY; will retry\n");
+    }
+}
+
+static void handle_toc_header_done(uint8_t daddr, uint8_t status, uint32_t residue) {
+    if (status != MSC_CSW_STATUS_PASSED) {
+        printf("disc: READ TOC header failed (CSW %u); will retry\n", status);
+        return;
+    }
+    if (residue > CD_TOC_HEADER_BYTES - 2u) {
+        printf("disc: READ TOC header short (residue %lu); will retry\n",
+               (unsigned long)residue);
+        return;
+    }
+
+    /* The length field counts the bytes that follow it, so the whole response
+     * is that plus the two bytes of the field itself. */
+    uint32_t total = (uint32_t)cd_get_be16(toc_buf) + 2u;
+
+    if (total < CD_TOC_HEADER_BYTES + CD_TOC_DESCRIPTOR_BYTES) {
+        printf("disc: READ TOC declares only %lu bytes, too short for a track\n",
+               (unsigned long)total);
+        return;
+    }
+    if (total > CD_TOC_MAX_BYTES) {
+        printf("disc: READ TOC declares %lu bytes, clamping to %u\n",
+               (unsigned long)total, (unsigned)CD_TOC_MAX_BYTES);
+        total = CD_TOC_MAX_BYTES;
+    }
+
+    if (!issue_toc_full(daddr, (uint16_t)total)) {
+        printf("disc: could not queue full READ TOC; will retry\n");
+    }
+}
+
+static void handle_toc_full_done(uint8_t status, uint32_t residue) {
+    if (status != MSC_CSW_STATUS_PASSED) {
+        printf("disc: READ TOC failed (CSW %u); will retry\n", status);
+        return;
+    }
+
+    uint32_t got = (residue <= toc_want_bytes) ? (toc_want_bytes - residue) : 0u;
+
+    cd_toc_err_t err = cd_toc_parse(toc_buf, got, &toc_cache);
+    if (err != CD_TOC_OK) {
+        printf("disc: TOC parse failed: %s (%lu bytes)\n",
+               cd_toc_err_str(err), (unsigned long)got);
+        return;
+    }
+
+    toc_valid = true;
+    print_toc(&toc_cache);
+}
+
+static void handle_event(const disc_event_t *ev) {
+    switch (ev->type) {
+        case EV_ATTACH:
+            printf("usb: device attached at address %u\n", ev->daddr);
+            break;
+
+        case EV_DETACH:
+            printf("usb: device detached at address %u\n", ev->daddr);
+            if (ev->daddr == drive_daddr) {
+                drive_daddr = 0;
+                in_flight = OP_NONE;
+                toc_valid = false;
+                disc_state_valid = false;
+                last_sense_valid = false;
+                printf("usb: drive gone; waiting for another\n");
+            }
+            break;
+
+        case EV_SCSI_DONE: {
+            scsi_op_t op = (scsi_op_t)ev->op;
+            in_flight = OP_NONE;
+
+            if (op == OP_APP) {
+                /* Clear the slot before calling out, so the callback may
+                 * submit the next command straight away. */
+                disc_done_fn fn = app_done;
+                void *ctx = app_ctx;
+                app_done = NULL;
+                app_ctx = NULL;
+                if (fn) {
+                    fn(ev->status == MSC_CSW_STATUS_PASSED, ev->status, ev->residue, ctx);
+                }
+                break;
+            }
+
+            switch (op) {
+                case OP_TUR:        handle_tur_done(ev->daddr, ev->status); break;
+                case OP_SENSE:      handle_sense_done(ev->daddr, ev->status); break;
+                case OP_TOC_HEADER: handle_toc_header_done(ev->daddr, ev->status, ev->residue); break;
+                case OP_TOC_FULL:   handle_toc_full_done(ev->status, ev->residue); break;
+                default: break;
+            }
+            break;
+        }
+    }
+}
+
+/* --- Polling --- */
+
+static void poll_tick(void) {
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+
+    if (in_flight != OP_NONE) {
+        if ((uint32_t)(now - in_flight_since_ms) >= SCSI_TIMEOUT_MS) {
+            printf("disc: %s timed out after %u ms; abandoning it\n",
+                   op_name(in_flight), (unsigned)SCSI_TIMEOUT_MS);
+            if (in_flight == OP_APP) {
+                disc_done_fn fn = app_done;
+                void *ctx = app_ctx;
+                app_done = NULL;
+                app_ctx = NULL;
+                in_flight = OP_NONE;
+                if (fn) {
+                    fn(false, 0xff, 0, ctx);
+                }
+            } else {
+                in_flight = OP_NONE;
+            }
+        }
+        return;
+    }
+
+    if (!polling_enabled) {
+        return;
+    }
+    if ((int32_t)(now - next_poll_ms) < 0) {
+        return;
+    }
+    next_poll_ms = now + POLL_INTERVAL_MS;
+
+    if (drive_daddr != 0) {
+        /* A failure here is endpoint contention, not an error: say nothing
+         * and try again on the next tick. */
+        (void)issue_tur(drive_daddr);
+        return;
+    }
+
+    for (uint8_t daddr = 1; daddr <= CFG_TUH_DEVICE_MAX; daddr++) {
+        if (issue_tur(daddr)) {
+            drive_daddr = daddr;
+            printf("usb: drive responding at address %u\n", daddr);
+            return;
+        }
+    }
+}
+
+/* --- TinyUSB callbacks: enqueue only --- */
+
+void tuh_mount_cb(uint8_t daddr)  { ev_push_full(EV_ATTACH, daddr, OP_NONE, 0, 0); }
+void tuh_umount_cb(uint8_t daddr) { ev_push_full(EV_DETACH, daddr, OP_NONE, 0, 0); }
+
+static bool scsi_complete_cb(uint8_t daddr, tuh_msc_complete_data_t const *cb_data) {
+    scsi_op_t op = (scsi_op_t)(uintptr_t)cb_data->user_arg;
+    ev_push_full(EV_SCSI_DONE, daddr, op, cb_data->csw->status, cb_data->csw->data_residue);
+    return true;
+}
+
+/* --- Public API --- */
+
+void disc_init(void) {
+    /* Route the shared USB D+/D- to the USB-A socket before starting the host
+     * stack, so the first bus reset goes to the right connector. */
+    gpio_init(PICO_USB_MUX);
+    gpio_set_dir(PICO_USB_MUX, GPIO_OUT);
+    gpio_put(PICO_USB_MUX, PICO_USB_MUX_HOST_LEVEL);
+    printf("usb mux   : GPIO%u -> %d (host / USB-A)\n",
+           (unsigned)PICO_USB_MUX, PICO_USB_MUX_HOST_LEVEL);
+
+    tuh_init(0);
+}
+
+void disc_task(void) {
+    tuh_task();
+
+    disc_event_t ev;
+    while (ev_pop(&ev)) {
+        handle_event(&ev);
+    }
+
+    poll_tick();
+}
+
+bool disc_present(void) { return drive_daddr != 0; }
+uint8_t disc_daddr(void) { return drive_daddr; }
+bool disc_ready(void) { return disc_state_valid && disc_state == CD_MEDIA_READY; }
+cd_media_status_t disc_media_status(void) {
+    return disc_state_valid ? disc_state : CD_MEDIA_OTHER_ERROR;
+}
+bool disc_has_toc(void) { return toc_valid; }
+const cd_toc_t *disc_toc(void) { return toc_valid ? &toc_cache : NULL; }
+bool disc_busy(void) { return in_flight != OP_NONE; }
+bool disc_polling(void) { return polling_enabled; }
+void disc_invalidate_toc(void) { toc_valid = false; }
+
+void disc_set_polling(bool enabled) {
+    polling_enabled = enabled;
+    if (enabled) {
+        /* Poll promptly on resume rather than waiting out a stale deadline. */
+        next_poll_ms = to_ms_since_boot(get_absolute_time());
+    }
+}
+
+bool disc_submit(const uint8_t *cdb, size_t cdb_len, void *data, uint32_t bytes,
+                 disc_done_fn done, void *ctx) {
+    if (drive_daddr == 0 || in_flight != OP_NONE) {
+        return false;
+    }
+    app_done = done;
+    app_ctx = ctx;
+    if (!scsi_issue(drive_daddr, OP_APP, cdb, cdb_len, data, bytes)) {
+        app_done = NULL;
+        app_ctx = NULL;
+        return false;
+    }
+    return true;
+}

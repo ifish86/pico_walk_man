@@ -1,0 +1,40 @@
+#include "cd_read.h"
+
+uint32_t cd_read_plan_chunk(uint32_t remaining, uint32_t ring_free, uint32_t max_chunk) {
+    uint32_t n = remaining;
+
+    if (ring_free < n) {
+        n = ring_free;
+    }
+    if (max_chunk != 0 && max_chunk < n) {
+        n = max_chunk;
+    }
+    if (n > CD_READ_MAX_SECTORS_PER_CMD) {
+        n = CD_READ_MAX_SECTORS_PER_CMD;
+    }
+    return n;
+}
+
+uint32_t cd_read_kbps(uint64_t bytes, uint32_t ms) {
+    if (ms == 0) {
+        return 0;
+    }
+    /* bytes/ms is already kB/s when kB is 1000 bytes: bytes per millisecond
+     * times 1000 ms/s divided by 1000 bytes/kB cancels exactly. */
+    return (uint32_t)(bytes / ms);
+}
+
+uint32_t cd_read_mbps_centi(uint64_t bytes, uint32_t ms) {
+    if (ms == 0) {
+        return 0;
+    }
+    /* bytes/ms = kB/s; * 100 / 1000 gives hundredths of MB/s. Multiply before
+     * dividing so the hundredths digit survives. */
+    return (uint32_t)((bytes * 100u) / ((uint64_t)ms * 1000u));
+}
+
+uint32_t cd_read_speed_kbps(uint32_t multiplier) {
+    /* 1x CD-DA is 176.4 kB/s; SET CD SPEED's field is in kB/s. 176 is the
+     * conventional integer value drives expect. */
+    return multiplier * 176u;
+}
