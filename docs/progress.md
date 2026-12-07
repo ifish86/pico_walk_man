@@ -155,7 +155,7 @@ only converts bytes in memory; nothing yet carries its output to a pin.
 
 ## M1 -- USB host enumeration
 
-Status: **acceptance criteria met on hardware. Two output-ordering bugs found and fixed; re-run to confirm the clean ordering.**
+Status: **PASS on hardware.** Acceptance criteria met, and the two output-ordering bugs are confirmed fixed.
 
 ### What exists
 
@@ -360,15 +360,41 @@ TinyUSB's device-level and class-level callbacks. Ask the driver.**
 - `bMaxPower` reporting: see the VBUS notes above. The field is 2 mA units in
   a `uint8_t`, so 510 mA is the USB 2.0 ceiling.
 
-### What a human needs to do next
+### Confirmed by the M1 hardware run
 
-Re-flash `rp2350_media_dev/build/usb_enum.uf2` and plug the drive in. Expect,
-in this order and with no timeout warning at all:
+Ordering is correct and the spurious warning is gone:
 
-1. `device 1 attached` with speed, VID/PID, strings, declared power, the
-   interface table, and the accept verdict.
-2. `MSC mounted (device 1)` with the LUN count and capacity lines.
-3. The INQUIRY block and `M1 COMPLETE`.
+```
+-- device 1 attached ---------------------------------------
+  speed           : full (12 Mbit/s)
+  VID:PID         : 0x13fd:0x0940
+  ...
+  itf 0 alt 0     : class 0x08 subclass 0x06 protocol 0x50, 2 endpoint(s)
+                    mass storage: SCSI transparent, Bulk-Only Transport
+                    ep 0x81 bulk in, 64 bytes
+                    ep 0x02 bulk out, 64 bytes
+  => TinyUSB's MSC host driver will accept this device.
 
-If that ordering holds and no spurious warning appears, M1 is closed and the
-acceptance criteria are met with correct output to match.
+-- MSC mounted (device 1) ----------------------------------
+  LUN count       : 1
+  LUN 0 capacity  : 215435 blocks of 2048 bytes (420 MiB)
+                    47:52 of running time if this is a CD
+  INQUIRY vendor  : ASUS
+  INQUIRY product : SBC-06D2X-U
+  INQUIRY revision: D201
+  peripheral type : 0x05 (CD/DVD)
+  removable       : yes
+  M1 COMPLETE for device 1
+```
+
+Device report, then MSC report, then INQUIRY, with no `MSC did not mount`
+warning. All four of M1's required facts are present: VID/PID,
+class/subclass/protocol, and the INQUIRY vendor/product.
+
+**M1 is closed.** The hardware notes to carry forward are the drive identity
+table above, the "ask the driver, do not infer callback ordering" rule, and
+the VBUS bodge.
+
+Not exercised by M1, and therefore still open for M8: unplug/replug detection.
+The `device N removed` path is written but was never triggered in this run.
+Worth a deliberate test when M8 comes round, or opportunistically before then.

@@ -140,7 +140,7 @@ Each milestone ends with a buildable firmware and a short note in `docs/progress
 | # | Milestone | Done when |
 |---|---|---|
 | M0 | Bring-up | Blink and PSRAM test pass on hardware (**done**) |
-| M1 | USB host enumeration | With the mux on USB-A, a connected drive prints VID/PID, class/subclass/protocol, and INQUIRY vendor/product on the console |
+| M1 | USB host enumeration | With the mux on USB-A, a connected drive prints VID/PID, class/subclass/protocol, and INQUIRY vendor/product on the console (**done**) |
 | M2 | Disc and TOC | Inserting an audio CD prints the track count and each track's start LBA and length in mm:ss. Removing and reinserting the disc is detected |
 | M3 | Sector reading | Reads a full track into the ring with READ CD. The console reports MB/s, retries, and errors. A host-side tool can compare a dump with a known rip |
 | M4 | I2S output | A 1 kHz sine plays cleanly through the DAC with zero underruns over 10 minutes |
