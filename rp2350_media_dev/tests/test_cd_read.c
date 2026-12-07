@@ -84,11 +84,73 @@ static void test_speed_request(void) {
     CHECK_EQ(cd_read_speed_kbps(4), 704u);
 }
 
+/*
+ * The M6 rule: a chunk the planner allows is not necessarily one worth
+ * issuing. Nothing here is hypothetical -- the "steady state" case below is
+ * what M5 actually did, 19,422 times in four minutes.
+ */
+static void test_chunk_worth_issuing(void) {
+    const uint32_t pref = CD_READ_DEFAULT_SECTORS_PER_CMD; /* 16 */
+    const uint32_t lots = 100000;
+
+    /* Nothing to issue. Usable as the caller's only gate. */
+    CHECK(!cd_read_chunk_worth_issuing(0, pref, lots));
+    CHECK(!cd_read_chunk_worth_issuing(0, 1, 0));
+
+    /* A whole chunk, or more than one. */
+    CHECK(cd_read_chunk_worth_issuing(pref, pref, lots));
+    CHECK(cd_read_chunk_worth_issuing(pref + 1, pref, lots));
+    CHECK(cd_read_chunk_worth_issuing(CD_READ_MAX_SECTORS_PER_CMD, pref, lots));
+
+    /* A fragment with plenty of track left: wait for room. */
+    CHECK(!cd_read_chunk_worth_issuing(1, pref, lots));
+    CHECK(!cd_read_chunk_worth_issuing(2, pref, lots));
+    CHECK(!cd_read_chunk_worth_issuing(pref - 1, pref, lots));
+
+    /* The same fragment is right when it is all that is left. */
+    CHECK(cd_read_chunk_worth_issuing(1, pref, 1));
+    CHECK(cd_read_chunk_worth_issuing(pref - 1, pref, pref - 1));
+    /* And when it is more than what is left, which cannot happen from the
+     * planner but must not say "wait" if it ever did. */
+    CHECK(cd_read_chunk_worth_issuing(5, pref, 3));
+
+    /* Isolation drops the preference to 1, so every single sector counts as
+     * a whole chunk -- otherwise a bad region could never be read. */
+    CHECK(cd_read_chunk_worth_issuing(1, 1, lots));
+    CHECK(cd_read_chunk_worth_issuing(1, 1, 1));
+
+    /*
+     * The pair that is the whole of M6's first change, composed with the
+     * planner exactly as play.c composes them.
+     */
+    /* Steady state, ring full, consumer freeing one sector at a time: the
+     * planner correctly says 1, and the rule correctly says wait. */
+    uint32_t n = cd_read_plan_chunk(lots, 1, pref);
+    CHECK_EQ(n, 1u);
+    CHECK(!cd_read_chunk_worth_issuing(n, pref, lots));
+
+    /* Filling from the low watermark, 1749 slots free: a whole chunk. */
+    n = cd_read_plan_chunk(lots, 1749, pref);
+    CHECK_EQ(n, pref);
+    CHECK(cd_read_chunk_worth_issuing(n, pref, lots));
+
+    /* Last few sectors of a span, ring wide open. */
+    n = cd_read_plan_chunk(3, 1749, pref);
+    CHECK_EQ(n, 3u);
+    CHECK(cd_read_chunk_worth_issuing(n, pref, 3));
+
+    /* Ring completely full: the planner says 0 and the gate agrees. */
+    n = cd_read_plan_chunk(lots, 0, pref);
+    CHECK_EQ(n, 0u);
+    CHECK(!cd_read_chunk_worth_issuing(n, pref, lots));
+}
+
 int main(void) {
     test_the_ceiling_is_the_real_one();
     test_plan_takes_the_minimum();
     test_plan_never_exceeds_the_ceiling();
     test_plan_returns_zero_when_blocked();
+    test_chunk_worth_issuing();
     test_throughput_arithmetic();
     test_speed_request();
     TEST_REPORT("cd_read");

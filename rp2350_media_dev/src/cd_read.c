@@ -38,3 +38,15 @@ uint32_t cd_read_speed_kbps(uint32_t multiplier) {
      * conventional integer value drives expect. */
     return multiplier * 176u;
 }
+
+bool cd_read_chunk_worth_issuing(uint32_t n, uint32_t max_chunk, uint32_t remaining) {
+    if (n == 0) {
+        return false;
+    }
+    /* A whole chunk, by the caller's own definition of whole. */
+    if (n >= max_chunk) {
+        return true;
+    }
+    /* Or everything that is left, in which case there will never be more. */
+    return n >= remaining;
+}

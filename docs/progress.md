@@ -2010,10 +2010,142 @@ after it.
 | `play` from the console | **met**, with and without a track argument |
 | `pause` from the console | **met**, position held, no pop on resume |
 | `stop` from the console | **met** |
-| `next` from the console | not exercised |
-| `prev` from the console | not exercised |
+| `next` from the console | **met** |
+| `prev` from the console | **met**, both the restart and the step-back case |
 
-`next` and `prev` share all their machinery with `play <track>`, which is
-verified -- they resolve a track number through host-tested code and then call
-`transport_play()`. That is not the same as having pressed them, so they stay
-listed as unexercised rather than assumed.
+All seven criteria met on hardware. M5 closed.
+
+## M6 -- buffering policy
+
+Status: **built, not yet run on hardware.**
+
+Acceptance (section 8): "Watermarks work, and the drive idles while the buffer
+drains. Gapless transitions between tracks. A short drive stall does not cause
+an underrun."
+
+Gapless transitions were already met in M5, twice, on two different pairs of
+tracks -- not by anything written for it but because playback is a span and
+nothing happens at a boundary. So M6 is the other three things.
+
+### The measurement M6 exists to fix
+
+M5's report, for a 4:24 span:
+
+```
+  drive         19422 commands, 0 retries, 0 short, 0 silenced
+```
+
+19,422 commands for 23,299 sectors is **1.20 sectors per command** against a
+configured chunk of 16, issued at 72.6 per second for the whole span.
+
+`cd_read_plan_chunk()` was doing exactly what it was asked. It answers "how
+many sectors may I read", bounded by free space in the ring -- and once the
+ring is full it stays full, with the consumer freeing one sector every 13.3
+ms. So the honest answer is 1, and M5 issued it, forever, in lockstep with
+playback. The buffer was full the entire time and bought nothing.
+
+### Two changes
+
+**The producer consults the watermarks.** `cd_ring_policy_next()` was written
+and host-tested back in M0 and never called by anything. Now the producer asks
+it every loop:
+
+```c
+cd_read_state_t want =
+    cd_ring_policy_next(fill_state, cd_ring_level(), cd_ring_usable(),
+                        water_low_pct, water_high_pct);
+```
+
+With the section 5 defaults of 50% and 95% on a 3499-sector ring, that is
+1749..3324 sectors, or 23.3..44.3 seconds of audio. The drive fills to 44 s,
+stops, and does not read again until 23 s is left.
+
+**A chunk the planner allows is not necessarily one worth issuing.** That
+second question is now `cd_read_chunk_worth_issuing()` in `cd_read.c` --
+pure, host-tested, and the reason the chunk size means anything at all:
+
+```c
+if (n >= max_chunk) return true;   /* a whole chunk */
+return n >= remaining;             /* or all that is left */
+```
+
+A fragment is only right when the span is ending, or when the caller has
+deliberately dropped the preference to 1 to isolate a bad sector. The
+hysteresis makes the fragment case rare on its own, since filling now starts
+with 1749 slots free, so this is mostly a guard -- but it is the rule that
+makes the failure impossible rather than unlikely.
+
+Both changes together, predicted:
+
+| | M5 measured | M6 predicted |
+|---|---|---|
+| sectors per command | 1.20 | 16 |
+| commands for the 47:52 disc | ~180,000 | ~13,500 |
+| drive duty cycle | 100% | ~17% |
+| idle stretches | none | 21 s at a time, ~137 bursts |
+
+The 4.3 s refill burst assumes the 852 kB/s M3 measured. The duty cycle is
+what section 8 means by "the drive idles while the buffer drains", and it is
+also the first time the 8 MiB of PSRAM does anything for power rather than
+just for skip resistance.
+
+### Proving the anti-skip, rather than asserting it
+
+"A short drive stall does not cause an underrun" is trivially true with 23
+seconds of headroom -- but trivially true is not measured, and the
+alternative is shaking the drive and hoping.
+
+`stall <seconds>` stops submitting reads for a set time while playback
+continues. It is accounted for exactly like an idle drive, because that is
+what it simulates: one that is not delivering. The ring drains visibly on the
+status line, and the question is whether `underruns` stays at 0 and whether
+the buffer recovers afterwards.
+
+A stall longer than 44 seconds *should* underrun, and that is worth doing too
+-- a buffer whose limit cannot be found has not been characterised.
+
+### New console commands
+
+| | |
+|---|---|
+| `water <lo> <hi>` | set the watermarks, % of the ring. Rejects `lo >= hi`, which is what makes it hysteresis rather than a single threshold the level chatters across |
+| `stall <seconds>` | stop reading for a while, playback continuing |
+
+The status line now says what the drive is doing:
+
+```
+playing: track 4 00:29/03:42  ring 99%  drive idle  underruns 0/0/0
+```
+
+and the report carries the duty cycle:
+
+```
+  drive         1456 commands for 23299 sectors (16.0 per command)
+  duty cycle    reading 41.2 s of 267.4 s (15%) in 6 bursts
+  watermarks    fill below 50%, stop at 95% of 3499 sectors (1749..3324)
+```
+
+Host suite: **164,616 checks, all passing** (cd_read gains 21).
+
+### What hardware has to settle
+
+The watermarks introduce something no previous milestone had: **long stretches
+where the drive is sent no commands at all.** Twenty-one seconds of silence on
+the bus, repeatedly, is new, and there are two ways it could bite:
+
+- The drive may spin down on its own and need to spin up again for each burst,
+  making refills much slower than the predicted 4.3 s. There is 23 s of
+  headroom, so this should be absorbed rather than audible -- but it would
+  show in the duty cycle and in the burst count.
+- TinyUSB's own state, and the `msc_host.c` race from M3, have only ever been
+  exercised with a command in flight most of the time.
+
+| Check | Expected |
+|---|---|
+| `play` then watch | `drive read` to 95%, then `drive idle` for ~21 s, repeating |
+| the report | about 16.0 sectors per command, duty cycle well under 30% |
+| sustained listen | `underruns 0/0/0` throughout, no change in sound |
+| `stall 30` | ring drains ~40% to ~10%, `underruns 0/0/0`, then refills |
+| `stall 60` | expected to underrun -- finding the limit is the point |
+| `water 20 90` | a longer idle stretch and a bigger burst, still no underruns |
+| a track boundary | still gapless, now with a refill burst possibly across it |

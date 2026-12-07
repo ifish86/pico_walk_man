@@ -184,6 +184,34 @@ static uint64_t stat_frames_at_start;
 static bool     monitor = true;
 static uint32_t next_monitor_ms;
 
+/* --- M6: read-ahead policy --------------------------------------------- */
+
+/*
+ * Whether the drive should be reading right now. The policy itself is
+ * `cd_ring_policy_next()`, which M5 did not consult -- that is the whole of
+ * M6's first criterion. The watermarks are settable from the console so the
+ * tradeoff between drive idle time and anti-skip headroom can be measured
+ * rather than assumed.
+ */
+static cd_read_state_t fill_state = CD_READ_IDLE;
+static uint8_t water_low_pct  = CD_RING_LOW_WATERMARK_PCT;
+static uint8_t water_high_pct = CD_RING_HIGH_WATERMARK_PCT;
+
+/*
+ * A deliberate read stall, for the anti-skip test. Section 8's M6 criterion
+ * is "a short drive stall does not cause an underrun", and with 46 s of
+ * buffer that ought to be trivially true -- but "ought to be" is not a
+ * measurement, and the alternative is shaking the drive and hoping.
+ */
+static uint32_t stall_until_ms;
+static uint32_t stall_ms_requested;
+static bool     stall_active;
+
+/* Duty cycle: how much of the span the drive actually spent reading. */
+static uint32_t stat_fill_ms;   /* completed FILLING episodes */
+static uint32_t stat_bursts;    /* how many episodes there were */
+static uint32_t fill_since_ms;  /* start of the current episode */
+
 /* One READ CD command's worth of sectors, sized to the hard ceiling so
  * chunk_pref can be raised at runtime. */
 static uint8_t stage[CD_READ_MAX_SECTORS_PER_CMD * CD_SECTOR_BYTES];
@@ -253,6 +281,50 @@ static bool audio_quiet(void) {
     return true;
 }
 
+static const char *drive_str(void) {
+    if (stall_active) {
+        return "STALL";
+    }
+    return (fill_state == CD_READ_FILLING) ? "read" : "idle";
+}
+
+/* Single place the fill state changes, so the duty-cycle accounting cannot
+ * drift away from the state it is measuring. */
+static void set_fill_state(cd_read_state_t next, uint32_t now) {
+    if (next == fill_state) {
+        return;
+    }
+    if (next == CD_READ_FILLING) {
+        fill_since_ms = now;
+        stat_bursts++;
+    } else {
+        stat_fill_ms += now - fill_since_ms;
+    }
+    fill_state = next;
+}
+
+/* Includes the episode in progress, so the figure is right mid-span. */
+static uint32_t fill_ms_total(uint32_t now) {
+    return stat_fill_ms +
+           ((fill_state == CD_READ_FILLING) ? (now - fill_since_ms) : 0u);
+}
+
+/* True while a deliberate stall is in force; clears itself when it expires. */
+static bool stalling(uint32_t now) {
+    if (!stall_active) {
+        return false;
+    }
+    if ((int32_t)(now - stall_until_ms) >= 0) {
+        stall_active = false;
+        printf("stall: %lu ms over, reads resume with ring at %lu%% (%lu sectors)\n",
+               (unsigned long)stall_ms_requested,
+               (unsigned long)(cd_ring_fill_permille() / 10u),
+               (unsigned long)cd_ring_level());
+        return false;
+    }
+    return true;
+}
+
 /* --- The producer ------------------------------------------------------- */
 
 static void chunk_done(bool ok, uint8_t csw_status, uint32_t residue, void *ctx);
@@ -264,6 +336,14 @@ static void submit_next_chunk(void) {
     uint32_t n = cd_read_plan_chunk(remaining, cd_ring_free(), pref);
     if (n == 0) {
         return; /* ring full, or nothing left: not an error */
+    }
+
+    /* Do not issue a fragment of a command; see cd_read.h for why, and for
+     * what M5 measured when this was missing. The watermark hysteresis makes
+     * it rare on its own, since filling now starts at 50% with 1749 free
+     * slots, but the rule is the reason the chunk size means anything. */
+    if (!cd_read_chunk_worth_issuing(n, pref, remaining)) {
+        return; /* wait for room for a whole chunk */
     }
 
     uint8_t cdb[16];
@@ -386,9 +466,30 @@ static void report_playback(const char *why) {
            (unsigned long long)(frames / MEDIA_I2S_FS_HZ),
            (unsigned long long)((frames % MEDIA_I2S_FS_HZ) * 1000u / MEDIA_I2S_FS_HZ),
            (unsigned long)a.starved, (unsigned long)a.late);
-    printf("  drive         %lu commands, %lu retries, %lu short, %lu silenced\n",
-           (unsigned long)stat_cmds, (unsigned long)stat_retries,
-           (unsigned long)stat_short_xfers, (unsigned long)stat_sectors_bad);
+    /* Sectors per command, to one decimal. The M5 baseline was 1.20 against
+     * a configured 16; it is the headline number for M6. */
+    uint32_t per_cmd_tenths =
+        (stat_cmds > 0) ? (uint32_t)((r.pushed * 10u) / stat_cmds) : 0u;
+    printf("  drive         %lu commands for %llu sectors (%lu.%lu per command)\n",
+           (unsigned long)stat_cmds, (unsigned long long)r.pushed,
+           (unsigned long)(per_cmd_tenths / 10u),
+           (unsigned long)(per_cmd_tenths % 10u));
+    printf("                %lu retries, %lu short, %lu silenced\n",
+           (unsigned long)stat_retries, (unsigned long)stat_short_xfers,
+           (unsigned long)stat_sectors_bad);
+
+    uint32_t filling = fill_ms_total(to_ms_since_boot(get_absolute_time()));
+    uint32_t duty = (ms > 0) ? (filling * 100u) / ms : 0u;
+    printf("  duty cycle    reading %lu.%lu s of %lu.%lu s (%lu%%) in %lu bursts\n",
+           (unsigned long)(filling / 1000u), (unsigned long)((filling % 1000u) / 100u),
+           (unsigned long)(ms / 1000u), (unsigned long)((ms % 1000u) / 100u),
+           (unsigned long)duty, (unsigned long)stat_bursts);
+    printf("  watermarks    fill below %u%%, stop at %u%% of %lu sectors"
+           " (%lu..%lu)\n",
+           (unsigned)water_low_pct, (unsigned)water_high_pct,
+           (unsigned long)cd_ring_usable(),
+           (unsigned long)((uint64_t)cd_ring_usable() * water_low_pct / 100u),
+           (unsigned long)((uint64_t)cd_ring_usable() * water_high_pct / 100u));
 #if MEDIA_TINYUSB_EPX_BULK
     printf("  epx           %lu conflicts, %lu stale avail\n",
            (unsigned long)hcd_rp2040_epx_conflicts,
@@ -430,6 +531,7 @@ static void transport_stop(const char *why) {
     } else {
         cd_ring_reset();
     }
+    stall_active = false;
     span_gen++;
     span_track = CD_PLAYER_NO_TRACK;
     span_start = span_end = lba_next = 0;
@@ -466,6 +568,13 @@ static bool transport_play(uint8_t track) {
     sector_attempts = 0;
     in_flight_sectors = 0;
     stat_cmds = stat_sectors_bad = stat_retries = stat_short_xfers = 0;
+    /* IDLE, not FILLING: the first policy call then counts the opening burst
+     * like any other, instead of the span starting mid-episode with no
+     * start time recorded. */
+    fill_state = CD_READ_IDLE;
+    stat_fill_ms = 0;
+    stat_bursts = 0;
+    stall_active = false;
     stat_start_ms = to_ms_since_boot(get_absolute_time());
     next_monitor_ms = stat_start_ms;
     media_i2s_stats_t a0;
@@ -573,12 +682,31 @@ static void play_task(void) {
         return;
     }
 
-    /* Producer: keep reading until the span is read out. */
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+
+    /* Checked unconditionally, so a stall still expires once the span has
+     * been read out and the producer has stopped asking. */
+    bool is_stalled = stalling(now);
+
+    /* Producer: read in bursts, governed by the watermarks, until the span is
+     * read out. A stall is accounted for exactly like an idle drive, because
+     * that is what it simulates: one that is not delivering. */
     if (!producer_done) {
         if (lba_next >= span_end) {
             producer_done = true;
-        } else if (!disc_busy()) {
-            submit_next_chunk();
+            set_fill_state(CD_READ_IDLE, now);
+        } else {
+            cd_read_state_t want =
+                cd_ring_policy_next(fill_state, cd_ring_level(), cd_ring_usable(),
+                                    water_low_pct, water_high_pct);
+            if (is_stalled) {
+                want = CD_READ_IDLE;
+            }
+            set_fill_state(want, now);
+
+            if (fill_state == CD_READ_FILLING && !disc_busy()) {
+                submit_next_chunk();
+            }
         }
     }
 
@@ -607,7 +735,6 @@ static void play_task(void) {
     if (!monitor || state == ST_PAUSED) {
         return;
     }
-    uint32_t now = to_ms_since_boot(get_absolute_time());
     if ((int32_t)(now - next_monitor_ms) < 0) {
         return;
     }
@@ -624,9 +751,9 @@ static void play_task(void) {
     cd_ring_get_stats(&r);
     media_i2s_stats_t a;
     media_i2s_get_stats(&a);
-    printf("%s: track %u %s/%s  ring %lu%%  underruns %llu/%lu/%lu\n",
+    printf("%s: track %u %s/%s  ring %lu%%  drive %s  underruns %llu/%lu/%lu\n",
            state_str(), tr, pos, len,
-           (unsigned long)(cd_ring_fill_permille() / 10u),
+           (unsigned long)(cd_ring_fill_permille() / 10u), drive_str(),
            (unsigned long long)r.underruns,
            (unsigned long)a.starved, (unsigned long)a.late);
 }
@@ -684,6 +811,10 @@ static void cmd_status(void) {
            disc_present() ? "present" : "absent",
            disc_ready() ? "ready" : "not ready");
     printf("chunk       %lu sectors per command\n", (unsigned long)chunk_pref);
+    printf("drive state %s (watermarks %u%%/%u%%, %lu..%lu sectors)\n",
+           drive_str(), (unsigned)water_low_pct, (unsigned)water_high_pct,
+           (unsigned long)((uint64_t)cd_ring_usable() * water_low_pct / 100u),
+           (unsigned long)((uint64_t)cd_ring_usable() * water_high_pct / 100u));
 }
 
 static void cmd_help(void) {
@@ -699,9 +830,13 @@ static void cmd_help(void) {
         "  status            state, position, buffer fill\n"
         "  stats             the full playback report\n"
         "  chunk <n>         sectors per READ CD command (1..%u)\n"
+        "  water <lo> <hi>   read-ahead watermarks, %% of the ring (now %u/%u)\n"
+        "  stall <seconds>   stop reading, to prove the buffer carries playback\n"
         "  mon               toggle the periodic status line\n\n",
         (unsigned)CD_PLAYER_RESTART_SECONDS,
-        (unsigned)CD_READ_MAX_SECTORS_PER_CMD);
+        (unsigned)CD_READ_MAX_SECTORS_PER_CMD,
+        (unsigned)CD_RING_LOW_WATERMARK_PCT,
+        (unsigned)CD_RING_HIGH_WATERMARK_PCT);
 }
 
 static void skip_spaces(const char **p) {
@@ -796,6 +931,39 @@ static void run_line(void) {
         } else {
             printf("usage: chunk <1..%u>\n", CD_READ_MAX_SECTORS_PER_CMD);
         }
+    } else if (word_is(&p, "stall")) {
+        uint32_t secs = 0;
+        if (!next_u32(&p, &secs) || secs == 0 || secs > 120) {
+            printf("usage: stall <1..120>  (seconds to stop reading)\n");
+        } else if (state != ST_PLAYING) {
+            printf("stall: only meaningful while playing\n");
+        } else {
+            stall_ms_requested = secs * 1000u;
+            stall_until_ms = to_ms_since_boot(get_absolute_time()) + stall_ms_requested;
+            stall_active = true;
+            printf("stall: no reads for %lu s; ring is %lu%% (%lu sectors, %lu s of"
+                   " audio)\n",
+                   (unsigned long)secs,
+                   (unsigned long)(cd_ring_fill_permille() / 10u),
+                   (unsigned long)cd_ring_level(),
+                   (unsigned long)(cd_ring_level() / CD_SECTORS_PER_SECOND));
+        }
+    } else if (word_is(&p, "water")) {
+        uint32_t lo = 0, hi = 0;
+        if (!next_u32(&p, &lo) || !next_u32(&p, &hi)) {
+            printf("usage: water <low%%> <high%%>\n");
+        } else if (lo >= hi || hi > 100) {
+            /* low < high is what makes it hysteresis rather than a single
+             * threshold the level would chatter across. */
+            printf("water: need low < high <= 100\n");
+        } else {
+            water_low_pct = (uint8_t)lo;
+            water_high_pct = (uint8_t)hi;
+            printf("water: fill below %lu%%, stop at %lu%% (%lu..%lu sectors)\n",
+                   (unsigned long)lo, (unsigned long)hi,
+                   (unsigned long)((uint64_t)cd_ring_usable() * lo / 100u),
+                   (unsigned long)((uint64_t)cd_ring_usable() * hi / 100u));
+        }
     } else if (word_is(&p, "mon")) {
         monitor = !monitor;
         printf("mon: %s\n", monitor ? "on" : "off");
@@ -847,6 +1015,9 @@ int main(void) {
     printf("ring      : %lu sectors usable (%lu s of audio)\n",
            (unsigned long)cd_ring_usable(),
            (unsigned long)(cd_ring_usable() / CD_SECTORS_PER_SECOND));
+    printf("watermarks: fill below %u%%, stop at %u%%\n",
+           (unsigned)CD_RING_LOW_WATERMARK_PCT,
+           (unsigned)CD_RING_HIGH_WATERMARK_PCT);
     printf("preroll   : %u sectors (%u s)\n",
            (unsigned)PREROLL_SECTORS, (unsigned)(PREROLL_SECTORS / CD_SECTORS_PER_SECOND));
 

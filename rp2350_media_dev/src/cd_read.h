@@ -69,6 +69,25 @@ _Static_assert(CD_READ_DEFAULT_SECTORS_PER_CMD <= CD_READ_MAX_SECTORS_PER_CMD,
  */
 uint32_t cd_read_plan_chunk(uint32_t remaining, uint32_t ring_free, uint32_t max_chunk);
 
+/*
+ * Whether a planned chunk of `n` sectors is worth issuing now.
+ *
+ * `cd_read_plan_chunk()` answers "how many may I read", which is bounded by
+ * the free space in the ring. During steady-state playback that free space is
+ * one or two sectors -- the consumer frees one every 13.3 ms -- so the honest
+ * answer is 1, and a caller that issues it reads the disc one sector at a
+ * time in lockstep with playback. M5 measured 19,422 commands for 23,299
+ * sectors that way, 1.20 per command against a configured 16.
+ *
+ * So the planner's answer needs a second question: is this a whole chunk, or
+ * all that is left? A fragment is only right when the span is ending, or when
+ * the caller has deliberately dropped `max_chunk` to 1 to isolate a bad
+ * sector. Anything else should wait for room.
+ *
+ * Returns false for n == 0, so a caller can use this as its only gate.
+ */
+bool cd_read_chunk_worth_issuing(uint32_t n, uint32_t max_chunk, uint32_t remaining);
+
 /* Throughput in kB/s (1000 bytes) from a byte count and an elapsed time in
  * milliseconds, computed in integers so no float formatting is needed in
  * firmware. Returns 0 when ms is 0. */
