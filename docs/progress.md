@@ -1226,3 +1226,84 @@ chunk-boundary arithmetic, since 464 is not a multiple of 27.
 - [ ] **`tools/cdcmp.py` against a known rip** -- `dump` is still untested on hardware
 - [ ] the retry, isolation and silence-substitution paths are still untested,
       since nothing has gone wrong yet
+
+### M3 third hardware run: bytes verified, and the conflict pinned down
+
+```
+read 2 464, chunk 16  ->  CRC32 2f00c30c   (589 kB/s, 3.3x, 1850 ms)
+pre-patch, same range ->  CRC32 2f00c30c   (54 kB/s, 0.3x)
+```
+
+**Identical.** 1,091,328 bytes, bit for bit, at 10.8 times the rate. That
+clears the real risk in this patch: if the DATA0/DATA1 toggle, the double
+buffering or the EPX hand-off were wrong, packets would be dropped or
+duplicated and the CRC would differ. They are not.
+
+589 kB/s here against 483 earlier is not a further improvement; the run is
+only 1850 ms and the drive was already spun up and at speed, so there is no
+ramp dragging the average down.
+
+#### The conflict: `ep 81 held it, ep 02 refused`
+
+Bulk IN held EPX, bulk OUT was refused. So it was two SCSI commands
+overlapping, not the USB stack against the application. The mechanism is in
+`msc_host.c:129`:
+
+```c
+bool tuh_msc_scsi_command(uint8_t daddr, msc_cbw_t const* cbw, ...) {
+  TU_VERIFY(p_msc->configured);
+  TU_VERIFY(usbh_edpt_claim(daddr, p_msc->ep_out));   // ep_out only
+  ...
+  p_msc->buffer = data;
+  p_msc->complete_cb = complete_cb;
+  p_msc->stage = MSC_STAGE_CMD;                        // device-wide state
+  if (!usbh_edpt_xfer(daddr, p_msc->ep_out, ...)) { ... return false; }
+```
+
+The claim is per endpoint, but `stage`, `buffer` and `complete_cb` are one
+set per device. Once a CBW has gone out, `ep_out` is released while the data
+and CSW phases are still running on `ep_in`, so a second command can claim
+`ep_out` and submit. Two commands are then in flight sharing one set of
+state fields. During spin-up there are two pollers doing exactly this:
+TinyUSB's unbounded TUR/REQUEST SENSE loop (found in M2, still unfixed) and
+`disc.c`'s own 500 ms TUR.
+
+**Correction to what I wrote earlier.** I said the EPX refusal was better
+than a corrupted transfer, implying it protected us. It does not. Those three
+assignments happen *before* `usbh_edpt_xfer()`, so the state is already
+clobbered by the time the HCD refuses: the first command's completion will
+run with the second command's callback and buffer. The refusal stops the
+wire transfer, not the overwrite. This is a pre-existing TinyUSB race that
+EPX made *visible* -- the counter is new, the bug is not -- and it is not
+fixable from the HCD layer.
+
+It was survivable in practice: one event per insertion, during spin-up,
+where both commands are TURs or REQUEST SENSEs whose completions going to
+the wrong callback just means both loops retry. The disc came ready and read
+perfectly. But it is a real window, and it is open at every disc insertion.
+
+No clean guard exists in our code. `usbh_edpt_busy()` is in `usbh_pvt.h`,
+and `msc_host.h` does not expose `ep_in`/`ep_out`, so `disc.c` cannot ask
+whether a transfer is in flight. The fix is to stop TinyUSB running its own
+commands, which means bounding that TUR/REQUEST SENSE loop -- vendoring
+`msc_host.c` the same way the port files were vendored.
+
+Worth doing, and worth doing soon, because the same loop is behind three
+things already recorded as blocked:
+
+- `usbh_driver_set_config_complete()` is never reached, so `tuh_msc_mount_cb()`
+  and `tuh_mount_cb()` never fire
+- `tuh_msc_ready()` is therefore useless, since it tests `p_msc->mounted`
+- `tuh_umount_cb()` is unreachable, so M8's unplug detection needs its own
+  mechanism
+
+One vendored file closes all four. Not starting it now: M3's acceptance is
+not met yet, and section 10 says one milestone at a time.
+
+#### M3 acceptance
+
+- [x] reads with READ CD into the ring; console reports throughput, retries, errors
+- [x] **bytes verified**: same CRC32 as the pre-patch read over the same range
+- [ ] a full track read to completion
+- [ ] `tools/cdcmp.py` against a known rip
+- [ ] the retry, isolation and silence-substitution paths remain untested
