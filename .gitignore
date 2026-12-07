@@ -1,0 +1,14 @@
+# CMake build trees
+build/
+cmake-build-*/
+
+# Host test binaries
+rp2350_media_dev/tests/test_cd_ring_math
+rp2350_media_dev/tests/test_cd_audio
+rp2350_media_dev/tests/test_cd_msf
+
+# Editor / OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store

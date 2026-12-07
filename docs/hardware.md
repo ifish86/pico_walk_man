@@ -1,0 +1,3 @@
+#define PICO_PSRAM_CS_PIN 47
+#define PICO_PSRAM_SIZE_BYTES (8 * 1024 * 1024)
+#define PICO_USB_MUX 39
