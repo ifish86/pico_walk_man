@@ -1040,3 +1040,107 @@ pop counts an underrun; `read_task()` runs hundreds of thousands of times a
 second, so a 20 s read logged 7 million of them. That made the one counter
 M4 and M6 depend on worthless. It now asks `cd_ring_level()` first and pops
 only what is there, so an underrun once again means the consumer starved.
+
+### M3 fix: bulk moved onto EPX
+
+Chosen: option 1, vendor and patch. The two port files now live in
+`rp2350_media_dev/external/tinyusb_epx/`, and the build compiles those
+instead of the SDK's copies. `/home/chris/pico-sdk` is untouched --
+`git status` in both the SDK and its TinyUSB submodule is clean.
+
+Option 2 first, since it was cheap. Upstream knows about this. TinyUSB's
+repo carries an unmerged draft branch, `origin/rp2040-hcd-epx`, whose
+`hcd_rp2040.c` says *"All non-interrupt endpoints use shared EPX"* -- the
+same conclusion, reached independently. It is not usable here: seven draft
+commits ("draft: hcd control work", "refactor hcd, get both control and
+interrupt endpoint working") amounting to a 532-line rewrite of the port,
+against a master far past the 0.18.0 the SDK bundles. Grafting that onto the
+SDK's copy would be a bigger and riskier change than the patch itself. A
+Raspberry Pi forum thread reaches the same diagnosis, tracing bulk support
+to TinyUSB PR #1434 and proposing EPX as the fix.
+
+So the patch here is upstream's idea at a fraction of the size: nine changes
+to `hcd_rp2040.c` and one to `rp2040_usb.c`, each marked `PATCH:` in place
+and listed in `external/tinyusb_epx/README.md`.
+
+The shape of it:
+
+- `_hw_endpoint_allocate()` points bulk endpoints' `endpoint_control`,
+  `buffer_control` and `hw_data_buf` at EPX, while still giving each one its
+  own `hw_endpoint` struct. The struct is what carries the DATA0/DATA1
+  toggle, the direction and the in-flight length, and those are per
+  endpoint. The registers are a single shared resource.
+- `hw_endpoint_start_next_buffer()` decides double buffering from the
+  hardware the endpoint sits on rather than from its endpoint number. This
+  is the change that lifts the ceiling.
+- `_hw_endpoint_init()` preserves `next_pid` when it re-initialises an
+  endpoint it has seen before, because EPX gets re-pointed every time it
+  changes hands and a bulk data toggle has to survive that. A device drops a
+  packet carrying the wrong PID, so getting this wrong would look like a
+  drive that stops responding.
+- `epx_owner` tracks which endpoint holds the registers, so buffer-status
+  bit 0 is dispatched to the right struct instead of always to control.
+
+#### Two hazards the change creates, and what was done about them
+
+**One transfer at a time on EPX, across control and all bulk endpoints.**
+`hcd_edpt_xfer()` refuses a transfer when another endpoint's is still
+running, and counts the refusal in `hcd_rp2040_epx_conflicts`. Nothing in
+this project should ever collide -- `usbh` runs one control transfer at a
+time, enumeration finishes before reading starts, and `disc.c` issues one
+SCSI command at a time -- so the counter is there to prove that, not to
+paper over it. It is printed in the read report and should read zero.
+
+**A short packet in a double-buffered IN transfer leaves buffer 1 marked
+available.** The next transfer on EPX would then hit
+`panic("ep %02X was already available")`, which hangs the firmware -- over a
+read error the retry logic is otherwise built to handle. Upstream left this
+case open, as a `#if 0` block in `_hw_endpoint_xfer_sync()` with "couldn't
+figure out how to handle this case". `hcd_edpt_xfer()` now clears the
+leftover, which is safe because nothing is in flight at that point, and
+counts it in `hcd_rp2040_epx_stale_avail`. A READ CD data phase is an exact
+multiple of 64 bytes, so a clean read should never trip it.
+
+#### Guards against this going stale
+
+`CMakeLists.txt` checks the md5 of the SDK's two files against
+`external/tinyusb_epx/UPSTREAM-md5.txt` and fails the configure step if
+either has moved, naming both hashes and what to do. Verified by corrupting
+the expected hash and confirming the configure fails with that message. An
+SDK update therefore cannot quietly leave the vendored copy behind.
+
+`-DMEDIA_TINYUSB_EPX_BULK=OFF` builds against the stock port instead, which
+is how to get a baseline number to compare against. Both configurations
+build clean. Confirmed from the build which driver each one compiles:
+
+```
+build/CMakeFiles/sector_read.dir/external/tinyusb_epx/hcd_rp2040_epx.c.o   # patched
+build/CMakeFiles/sector_read.dir/.../rp2040/hcd_rp2040.c.o                 # stock
+```
+
+#### Status: built, not yet measured
+
+Clean build of all four targets, no warnings. All 162,024 host checks still
+pass. **None of this is verified on hardware yet** -- it is a change to
+interrupt-driven USB transfer scheduling, which is exactly the kind of thing
+that either works at eight times the speed or fails in a way host tests
+cannot see. What the next hardware run has to establish:
+
+| Check | Expected |
+|---|---|
+| `read 2` throughput | well above 176 kB/s; the stock port gave 54.6 |
+| `epx conflicts` | 0 |
+| `stale avail` | 0 on a clean read |
+| `sectors bad`, `retries`, `short xfers` | 0 |
+| CRC32 of track 2 | `2f00c30c`, unchanged from the 54 kB/s run |
+
+That CRC is the real check. It was computed over 464 sectors at 54 kB/s
+before any of this; if the same sectors read back to the same CRC at the new
+speed, the data toggle, the double buffering and the EPX hand-off are all
+correct. A wrong CRC at a fast rate would mean packets are being dropped or
+duplicated, which is the failure mode this patch could plausibly introduce.
+
+Note that `usb_enum` and `toc_read` now build against the patched port too,
+since there is one USB stack per project. M2's acceptance does not depend on
+bulk throughput, so this does not reopen it, but it does mean `toc_read` is
+running different transfer code than when it passed.

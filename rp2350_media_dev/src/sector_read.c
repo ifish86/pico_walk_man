@@ -36,6 +36,12 @@
 
 #include "tusb.h"
 
+#if MEDIA_TINYUSB_EPX_BULK
+/* Bulk runs on the shared EPX hardware, so only one transfer can be in
+ * flight on it at a time. See external/tinyusb_epx/README.md. */
+#include "tinyusb_epx.h"
+#endif
+
 #include "board_init.h"
 #include "cd_audio.h"
 #include "cd_cdb.h"
@@ -141,6 +147,14 @@ static void report_read(void) {
            (unsigned long)rs.drops, (unsigned long)rs.underruns);
     printf("  ring level   %lu / %lu sectors\n",
            (unsigned long)cd_ring_level(), (unsigned long)cd_ring_usable());
+#if MEDIA_TINYUSB_EPX_BULK
+    /* Should always be zero. Anything else means a control transfer and a
+     * bulk transfer wanted the shared EPX hardware at the same moment and
+     * one of them was refused, which would show up as a failed command. */
+    printf("  epx          conflicts %lu  stale avail %lu\n",
+           (unsigned long)hcd_rp2040_epx_conflicts,
+           (unsigned long)hcd_rp2040_epx_stale_avail);
+#endif
 
     if (stat_sectors_bad == 0 && stat_retries == 0 && stat_short_xfers == 0) {
         printf("  clean read, no retries and no errors\n");

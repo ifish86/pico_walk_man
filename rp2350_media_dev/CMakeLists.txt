@@ -19,6 +19,92 @@ if(NOT PICO_RP2350)
     message(FATAL_ERROR "RP2350 only: this project needs the QMI CS1 PSRAM window.")
 endif()
 
+# ---- TinyUSB host port: run bulk on EPX ---------------------------------
+# The SDK's host port puts every non-control endpoint on an "interrupt"
+# endpoint slot, which is single buffered and started once per USB frame.
+# That caps bulk at one 64-byte packet per 1 ms frame -- 64 kB/s, measured at
+# 54.6 kB/s on hardware, against the 176.4 kB/s a CD needs for real-time
+# playback. external/tinyusb_epx holds patched copies of the two port files
+# that put bulk on the EPX hardware instead, which is double buffered and
+# runs packets back to back. The Pico SDK itself is left untouched.
+#
+# Turn this off for a baseline measurement against the stock port:
+#   cmake -DMEDIA_TINYUSB_EPX_BULK=OFF ..
+option(MEDIA_TINYUSB_EPX_BULK "Build the patched host port that runs bulk on EPX" ON)
+
+if(NOT PICO_TINYUSB_PATH)
+    set(PICO_TINYUSB_PATH ${PICO_SDK_PATH}/lib/tinyusb)
+endif()
+set(MEDIA_TUSB_PORT_DIR ${PICO_TINYUSB_PATH}/src/portable/raspberrypi/rp2040)
+set(MEDIA_TUSB_EPX_DIR ${CMAKE_CURRENT_LIST_DIR}/external/tinyusb_epx)
+
+if(MEDIA_TINYUSB_EPX_BULK)
+    if(NOT TARGET tinyusb_host_base)
+        message(FATAL_ERROR "tinyusb_host_base is not defined; cannot swap the host port.")
+    endif()
+
+    # Fail the configure step rather than quietly build a stale patch if an
+    # SDK update moves the files this copy was taken from.
+    file(STRINGS ${MEDIA_TUSB_EPX_DIR}/UPSTREAM-md5.txt MEDIA_TUSB_MD5_LINES)
+    foreach(LINE IN LISTS MEDIA_TUSB_MD5_LINES)
+        string(REGEX MATCH "^[0-9a-f]+" MEDIA_TUSB_MD5_WANT "${LINE}")
+        string(REGEX REPLACE "^[0-9a-f]+ +" "" MEDIA_TUSB_MD5_FILE "${LINE}")
+        file(MD5 ${MEDIA_TUSB_PORT_DIR}/${MEDIA_TUSB_MD5_FILE} MEDIA_TUSB_MD5_GOT)
+        if(NOT MEDIA_TUSB_MD5_GOT STREQUAL MEDIA_TUSB_MD5_WANT)
+            message(FATAL_ERROR
+                "${MEDIA_TUSB_MD5_FILE} in the Pico SDK has changed: "
+                "${MEDIA_TUSB_MD5_GOT}, expected ${MEDIA_TUSB_MD5_WANT}. "
+                "external/tinyusb_epx was patched from the older copy. "
+                "Re-vendor it (see external/tinyusb_epx/README.md), or "
+                "configure with -DMEDIA_TINYUSB_EPX_BULK=OFF.")
+        endif()
+    endforeach()
+
+    # tinyusb_host_base is an INTERFACE library, so its source list can be
+    # rewritten in place: drop the SDK's two port files, add ours.
+    get_target_property(MEDIA_TUH_SOURCES tinyusb_host_base INTERFACE_SOURCES)
+    set(MEDIA_TUH_KEPT "")
+    set(MEDIA_TUH_DROPPED 0)
+    foreach(SRC IN LISTS MEDIA_TUH_SOURCES)
+        if(SRC MATCHES "/(hcd_rp2040|rp2040_usb)\\.c$")
+            math(EXPR MEDIA_TUH_DROPPED "${MEDIA_TUH_DROPPED} + 1")
+        else()
+            list(APPEND MEDIA_TUH_KEPT ${SRC})
+        endif()
+    endforeach()
+    if(NOT MEDIA_TUH_DROPPED EQUAL 2)
+        message(FATAL_ERROR
+            "expected to replace 2 host port sources, matched ${MEDIA_TUH_DROPPED}")
+    endif()
+    list(APPEND MEDIA_TUH_KEPT
+        ${MEDIA_TUSB_EPX_DIR}/hcd_rp2040_epx.c
+        ${MEDIA_TUSB_EPX_DIR}/rp2040_usb_epx.c
+    )
+    set_target_properties(tinyusb_host_base PROPERTIES
+        INTERFACE_SOURCES "${MEDIA_TUH_KEPT}")
+
+    # The vendored files include "rp2040_usb.h" by name, which used to
+    # resolve relative to their own directory in the SDK.
+    target_include_directories(tinyusb_host_base INTERFACE
+        ${MEDIA_TUSB_PORT_DIR}
+        ${MEDIA_TUSB_EPX_DIR}
+    )
+
+    # The same suppressions the SDK applies to its own copy of rp2040_usb.c.
+    if(PICO_C_COMPILER_IS_GNU)
+        set_source_files_properties(${MEDIA_TUSB_EPX_DIR}/rp2040_usb_epx.c
+            PROPERTIES COMPILE_FLAGS "-Wno-stringop-overflow -Wno-array-bounds")
+    endif()
+
+    # Lets firmware print hcd_rp2040_epx_conflicts without breaking the
+    # -DMEDIA_TINYUSB_EPX_BULK=OFF build, where that symbol does not exist.
+    target_compile_definitions(tinyusb_host_base INTERFACE MEDIA_TINYUSB_EPX_BULK=1)
+
+    message(STATUS "TinyUSB host port: patched copy in external/tinyusb_epx (bulk on EPX)")
+else()
+    message(STATUS "TinyUSB host port: stock SDK copy (bulk capped at 64 kB/s)")
+endif()
+
 # Pure logic, no SDK dependencies. Also compiled by tests/ with plain gcc.
 set(CD_PURE_SOURCES
     src/cd_ring_math.c
