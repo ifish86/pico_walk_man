@@ -22,9 +22,9 @@
  *
  * Output format: one 32-bit word per channel, sample in the top 16 bits and
  * zeros below, left channel first. Shifted out MSB-first that gives exactly
- * the 64 fs layout the PCM5122 expects -- 16 data bits followed by 16 zero
+ * the 64 fs layout the PCM5102A expects -- 16 data bits followed by 16 zero
  * bits in each 32-bit slot -- so the PIO program is a plain 32-bit `out` per
- * channel with no zero-padding loop.
+ * channel with no zero-padding loop. The DAC ignores the padding bits.
  *
  * (The alternative, one packed (L << 16) | R word per frame, can only fill a
  * 32 fs frame, so the PIO program would have to generate the padding itself.

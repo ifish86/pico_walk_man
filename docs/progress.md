@@ -50,13 +50,27 @@ aliasing artefact. Recorded in `docs/hardware.md`.
 **I2S word format: two words per frame.** Section 7 of the proposal left this
 open. `cd_audio_sector_to_i2s()` emits one 32-bit word per channel, sample in
 the top 16 bits and zeros below. Shifted out MSB-first that is exactly the
-64 fs layout the PCM5122 wants -- 16 data bits then 16 zero bits per slot --
+64 fs layout the PCM5102A wants -- 16 data bits then 16 zero bits per slot --
 so the PIO program is a plain 32-bit `out` per channel with no zero-padding
 loop and no `x` register burnt on a counter. The packed `(L << 16) | R`
 alternative cannot work directly: one word can only fill a 32 fs frame, so
 PIO would have to synthesise the padding. Cost is a doubled SRAM ping-pong
 and 352.8 kB/s of DMA, which is nothing. This supersedes the "keep this
 interface" note in section 4.
+
+**The DAC is a PCM5102A, not a PCM5122.** Identified from the module's pin
+header: VCC, GND, SCK, BCK, LRCK, DIN, and no I2C. A PCM5122 is a software-mode
+part that must be configured over I2C, so a board with no SDA/SCL cannot be
+one; the PCM5102A is hardware-strapped and needs no register setup. This
+settles open item 1 of proposal section 11 and removes the I2C fallback from
+section 7 -- nothing shares I2C1 with the display after all.
+
+The important consequence is a wiring one: **the module's SCK pin is its
+system clock (MCLK) input, not a serial clock, and must be tied to GND** to
+select the internal PLL off BCK. Floating, these modules typically output
+nothing while looking correctly wired. It is also the only option available:
+a 256 fs MCLK is 11.2896 MHz and 152.4 / 11.2896 = 13.4985, so there is no
+integer, jitter-free way to synthesise one. Pinout in `docs/hardware.md`.
 
 **Ring depth lives in `cd_ring_math.h`.** `CD_RING_SECTORS` is geometry, so it
 sits with the arithmetic where the host tests can use the real value instead
@@ -77,10 +91,13 @@ of a duplicated constant.
    `psram_reinitialize()`; muxing the CS pad is left to the bootrom via
    `flash_start_xip()`. Expected to work, but it is a different code path and
    the M0 hardware run is what confirms it.
-3. **152.4 MHz is new.** PSRAM has only been proven at the stock 150 MHz. At
+3. **M4 needs no DAC init code.** With the PCM5102A confirmed as
+   hardware-strapped, M4 is purely PIO plus DMA plus the SCK-to-GND wiring
+   check. Verify LRCK on a scope as section 7 asks; expect 44,097.2 Hz.
+4. **152.4 MHz is new.** PSRAM has only been proven at the stock 150 MHz. At
    152.4 MHz `psram_configure_params()` picks divisor 2 (76.2 MHz QSPI) and a
    matching rxdelay. The M0 run re-tests this.
-4. **Target 2x, not 4x, for M3.** Section 6 reads as though full-speed USB has
+5. **Target 2x, not 4x, for M3.** Section 6 reads as though full-speed USB has
    lots of headroom over CD-DA. It does not: the hard ceiling for FS bulk is
    19 x 64 B x 1000 frames/s = 1.216 MB/s, and real TinyUSB BOT throughput
    usually lands 600-900 kB/s, so 4x (705.6 kB/s) sits inside the noise of

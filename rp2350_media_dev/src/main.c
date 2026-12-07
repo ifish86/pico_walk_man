@@ -23,7 +23,8 @@
  * Chosen so that an integer PIO divider of 27, at 2 cycles per BCLK, gives
  * BCLK 2.8222 MHz and fs 44,097.2 Hz (-63 ppm of 44.1 kHz). An integer
  * divider keeps BCLK free of fractional-divider jitter, which matters because
- * the PCM5122 recovers its clocks from BCLK with no MCLK.
+ * the PCM5102A recovers its clocks from BCLK with no MCLK (its SCK pin is
+ * tied to GND, selecting the internal PLL).
  * See docs/project_proposal.md section 7. */
 #define SYS_CLOCK_VCO_HZ   (1524 * MHZ)
 #define SYS_CLOCK_POSTDIV1 5

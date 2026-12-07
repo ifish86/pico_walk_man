@@ -50,9 +50,15 @@ pico_board_cmake_set(PICO_PLATFORM, rp2350)
 #define PICO_DEFAULT_I2C_SCL_PIN 3
 #endif
 
-// --- I2S to the PCM5122 DAC module, 3-wire (no MCLK) ---
+// --- I2S to the PCM5102A DAC module, 3-wire (no MCLK) ---
 // LRCLK must stay BCLK + 1: the PIO program side-sets both from a
 // 2-bit contiguous side-set base at BCLK.
+//
+// Only these three signals are driven. The module's fourth digital pin, SCK,
+// is its system clock (MCLK) INPUT and is tied to GND on the board so the
+// PCM5102A runs from its internal PLL off BCK -- it is deliberately not a
+// GPIO here. The module is hardware-strapped, so there is no I2C setup.
+// See docs/hardware.md.
 #ifndef PICO_MEDIA_I2S_DATA_PIN
 #define PICO_MEDIA_I2S_DATA_PIN 9
 #endif

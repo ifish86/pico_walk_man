@@ -34,7 +34,7 @@ The firmware is written in C against the official Raspberry Pi Pico SDK (CMake),
 | Display | I2C screen on connector J9, on I2C1: SDA GPIO2, SCL GPIO3. The M1 OLED footprint shares the same bus (pullups come from the display module) |
 | USB-A VBUS | +5 V rail after a BAT20J Schottky (about 4.6 V), **no current limit** |
 | GPIO headers | J3 / J4 / J5 break out most GPIOs. J4 pin 26 is GPIO47 (PSRAM CS): never use it |
-| I2S DAC | PCM5122 module, 3-wire (LRCLK, BCLK, DATA), no MCLK |
+| I2S DAC | PCM5102A module, 3-wire (LRCK, BCK, DIN), no MCLK. Hardware mode, no I2C. Its **SCK pin is the master clock input and must be tied to GND** to select the internal PLL; it is not a serial clock |
 | I2S pins | DATA **GPIO9** (J3 pin 11), BCLK **GPIO10** (J3 pin 14), LRCLK **GPIO11** (J3 pin 15), GND on J3 pins 12/13. LRCLK must stay BCLK + 1 for PIO side-set |
 | Flash | Assume 4 MB |
 | Test drive | Generic bus-powered USB DVD drive |
@@ -101,17 +101,23 @@ Rules:
 
 ## 7. Technical notes for the audio side
 
-### DAC: PCM5122, 3-wire
+### DAC: PCM5102A, 3-wire
 
-- No MCLK is provided. The PCM5122 derives its internal clocks from BCLK with its PLL, so BCLK must be clean and continuous.
-- Format: standard I2S (Philips), BCLK = **64 fs** (32-bit slot per channel). Each 16-bit sample is sent MSB first in the top 16 bits of its slot, followed by 16 zero bits.
-- Keep BCLK and LRCLK running all the time, outputting silence when there is nothing to play. If they stop, the PCM5122 drops into power-save and has to resync, which causes pops and dropouts at track starts.
-- Assume the module is strapped for hardware mode (no register setup). If it turns out to need I2C control, it goes on I2C1 alongside the display (PCM5122 address 0x4C to 0x4F, display usually 0x3C). In that case add a minimal init: select the PLL reference = BCK, I2S 16-bit, unmute.
+Confirmed as a PCM5102A, not a PCM5122. It is a hardware-controlled part with
+**no I2C at all**: FLT, DEMP, XSMT and FMT are strapped on the module, so
+there is no register setup to write and nothing shares I2C1 with the display.
+Pinout and wiring are in `docs/hardware.md`.
+
+- **The module's SCK pin is the system clock (MCLK) input, not a serial clock. Tie it to GND.** That selects the internal PLL, which derives the system clock from BCK. Left floating the module typically outputs nothing or something unstable while appearing correctly wired. Some modules already ground it through a solder bridge; check continuity first. SCK must be low at power-up.
+- Grounding SCK is the only option open to us anyway: a 256 fs MCLK is 11.2896 MHz, and 152.4 MHz / 11.2896 MHz = 13.4985, so there is no jitter-free integer way to synthesise one.
+- No MCLK is provided, so the PCM5102A derives its clocks from BCK with its PLL and BCK must be clean and continuous.
+- Format: standard I2S (Philips), BCK = **64 fs** (32-bit slot per channel). Each 16-bit sample is sent MSB first in the top 16 bits of its slot, followed by 16 zero bits. The PCM5102A accepts 16-, 24- and 32-bit data at 32, 48 or 64 fs, so 64 fs with 16-bit samples is in spec.
+- Keep BCK and LRCK running all the time, outputting silence when there is nothing to play. If they stop, the PLL loses lock and has to resync, which causes pops and dropouts at track starts.
 
 ### Clocking
 
 - Run the system clock at **152.4 MHz**: VCO 1524 MHz (12 MHz x 127), post dividers 5 and 2, via `set_sys_clock_pll(1524000000, 5, 2)`.
-- With a PIO program that uses 2 instructions per BCLK, an **integer** PIO divider of 27 gives BCLK = 2.8222 MHz and fs = 44,097.2 Hz (-63 ppm). This is inaudible, and because the drive is buffered the small rate error does not matter. An integer divider avoids fractional-divider jitter on BCLK, which the PCM5122 PLL would otherwise have to track.
+- With a PIO program that uses 2 instructions per BCLK, an **integer** PIO divider of 27 gives BCLK = 2.8222 MHz and fs = 44,097.2 Hz (-63 ppm). This is inaudible, and because the drive is buffered the small rate error does not matter. An integer divider avoids fractional-divider jitter on BCLK, which the PCM5102A PLL would otherwise have to track.
 - This was the closest integer solution near stock speed; the only other one under 200 MHz is 169.33 MHz.
 - Change the clock early in `main()`, then call `psram_configure_params()` and `psram_reinitialize()`, all before launching core 1 and with interrupts disabled. Confirm the PSRAM self-test still passes at 152.4 MHz.
 - Verify the actual LRCLK frequency with a scope or a PIO/PWM frequency counter and report it.
@@ -172,13 +178,15 @@ Each milestone ends with a buildable firmware and a short note in `docs/progress
 
 Decided:
 
-- I2S on GPIO9/10/11 (DATA/BCLK/LRCLK) to a PCM5122, 3-wire, 64 fs.
+- I2S on GPIO9/10/11 (DIN/BCK/LRCK) to a PCM5102A, 3-wire, 64 fs, with the module's SCK tied to GND.
 - Test drive: a generic bus-powered USB DVD drive. Print its VID/PID at M1 and record it in `docs/progress.md`.
 - Flash: assume 4 MB.
 - Controls: **none for the demo.** Use the UART console for transport commands. Leave a clean hook in the player state machine for buttons later.
 - Display: the I2C screen on J9 (I2C1). Probe its address at boot and print it. Show track, elapsed time, and buffer fill.
+- DAC: the module is a **PCM5102A**, hardware mode, no I2C setup needed. Its SCK pin is tied to GND for internal-PLL operation. This settles what was open item 1.
+- I2S word format: two 32-bit words per frame, one per channel, sample in the top 16 bits. See section 7 and `docs/progress.md`.
 
 Still open:
 
-1. Does the PCM5122 module need I2C setup, or is it strapped for hardware mode? Find out during M4.
-2. Is the M1 OLED footprint populated as well as J9? If yes, check for an address clash.
+1. Is the M1 OLED footprint populated as well as J9? If yes, check for an address clash.
+2. The core module's LED pin is not recorded, so M0's blink falls back to a UART heartbeat. Add it to the board header when known.
