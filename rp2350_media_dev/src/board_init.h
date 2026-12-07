@@ -57,4 +57,19 @@ void media_stdio_early(void);
  */
 void media_stdio_resync(void);
 
+/*
+ * Decode POWMAN_CHIP_RESET into a short human-readable cause for the boot
+ * banner, e.g. "power-on" or "BROWN-OUT".
+ *
+ * Worth printing on every target. An unexplained reset has looked like a
+ * firmware hang since M2 -- it reappeared in M5, reproducibly, during the
+ * drive's first spin-up, which is the moment of peak current draw. A
+ * brown-out and a hard fault are indistinguishable from the console
+ * otherwise, and they have completely different fixes: one is the power
+ * supply, the other is the code.
+ *
+ * `raw` receives the register value, for the cases this does not name.
+ */
+const char *media_reset_cause(uint32_t *raw);
+
 #endif

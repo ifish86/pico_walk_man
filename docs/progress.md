@@ -1927,3 +1927,105 @@ full `chunk_pref`, or the span is ending -- falls out of the same change.
 
 `epx 1 conflicts` is the known `msc_host.c` race at disc insertion, unchanged
 from M3 and still the one real defect left in the USB path.
+
+### Second hardware run: pause and resume work, and a second gapless boundary
+
+`play 4` gave the right span -- `LBA 64654..215435 (33:30 of audio to the end
+of the span)`, track 4 through to the lead-out -- and ran for over four
+minutes at `underruns 0/0/0`.
+
+Pause holds position exactly:
+
+```
+play: paused at 00:29 (clocks still running)
+> play
+play: resumed
+> playing: track 4 00:29/03:42  ring 99%  underruns 0/0/0
+```
+
+Paused at 00:29, resumed at 00:29. Twice, the second time at 00:33. No pop
+either way, which is the PCM5102A's PLL staying locked because BCLK and LRCLK
+never stopped -- the reason pause writes explicit silence instead of halting
+the DMA.
+
+And the boundary again, on a different pair of tracks:
+
+```
+playing: track 4 03:41/03:42  ring 100%  underruns 0/0/0
+playing: track 5 00:00/04:25  ring 100%  underruns 0/0/0
+```
+
+### The unexplained reset from M2 is reproducible, and it is not random
+
+Both M5 sessions show the same thing at the top of the log: the banner prints,
+`disc: spinning up...` appears once or twice, and then the board boots again
+from scratch.
+
+```
+> 
+disc: spinning up...
+disc: spinning up...
+
+
+=== M5: playback ===
+boot      : alive at 150000 kHz; ...
+```
+
+That is a full cold boot, not a hang and not a fault handler -- the clock and
+PSRAM bring-up runs again from the top. It has been on the open-questions list
+since M2 as "the unexplained startup reset". What is new is that it is
+*reproducible*, and that it happens at a specific moment: **the drive's first
+spin-up**, which is the moment of peak current draw in the whole system.
+
+That points at the supply rather than the firmware, and the RP2350 can simply
+be asked. `POWMAN_CHIP_RESET` carries sticky status bits for the last reset:
+`HAD_BOR` (brown-out detector), `HAD_GLITCH_DETECT` (supply glitch),
+`HAD_POR` (power-on), `HAD_RUN_LOW` (reset pin), plus watchdog and debugger
+causes. `media_reset_cause()` in `board_init.c` decodes them, and
+`media_stdio_early()` now prints the result as the first line of every
+target's output, before the banner:
+
+```
+reset     : power-on  (CHIP_RESET 00010000)
+```
+
+This matters because a brown-out and a firmware fault look identical from the
+console and have nothing in common as fixes -- one is the power supply, the
+other is the code. Guessing which, for four milestones, has been a waste. The
+next boot after a drive-insertion reset will say which it is.
+
+If it reads `BROWN-OUT`, the fix is hardware: the drive's spin-up surge is
+pulling the shared rail down, and it needs its own supply or a powered hub.
+Nothing in firmware can fix that, but M8's "survives disc eject, drive unplug
+and replug" will need to know it is happening.
+
+### Noted for M7: the console echoes into the status line
+
+Typing during playback interleaves with the periodic status line:
+
+```
+pplaying: track 4 00:27/03:42  ring 100%  underruns 0/0/0
+auseplaying: track 4 00:29/03:42  ring 100%  underruns 0/0/0
+```
+
+That is "pause" being typed one character at a time between two status lines.
+Harmless, and `mon` turns the status line off, but the UI milestone should
+either hold the line while a command is being typed or redraw the prompt
+after it.
+
+### M5 acceptance: met
+
+| Criterion | Status |
+|---|---|
+| A disc plays from the ring through I2S | **met** -- 4:24 and 4:40 runs, `underruns 0/0/0` |
+| No audible glitches | **met**, including two track boundaries |
+| `play` from the console | **met**, with and without a track argument |
+| `pause` from the console | **met**, position held, no pop on resume |
+| `stop` from the console | **met** |
+| `next` from the console | not exercised |
+| `prev` from the console | not exercised |
+
+`next` and `prev` share all their machinery with `play <track>`, which is
+verified -- they resolve a track number through host-tested code and then call
+`transport_play()`. That is not the same as having pressed them, so they stay
+listed as unexercised rather than assumed.

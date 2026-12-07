@@ -3,6 +3,7 @@
 #include "pico/stdlib.h"
 #include "hardware/clocks.h"
 #include "hardware/psram.h"
+#include "hardware/structs/powman.h"
 #include "hardware/sync.h"
 #include "hardware/uart.h"
 #include <stdio.h>
@@ -47,6 +48,14 @@ void media_stdio_early(void) {
     /* The debug probe's USB-serial bridge needs a moment after the UART comes
      * up, or the first line is lost -- which would defeat the purpose. */
     sleep_ms(100);
+
+    /* Printed here rather than in each firmware's banner so every target
+     * reports it without having to remember to. It is the first line out,
+     * before the banner, because it describes how we got here. */
+    uint32_t raw = 0;
+    const char *cause = media_reset_cause(&raw);
+    printf("\nreset     : %s  (CHIP_RESET %08lx)\n",
+           cause, (unsigned long)raw);
 }
 
 void media_stdio_resync(void) {
@@ -58,4 +67,45 @@ void media_stdio_resync(void) {
      * register the driver a second time. */
     uart_set_baudrate(uart_default, PICO_DEFAULT_UART_BAUD_RATE);
     sleep_ms(20);
+}
+
+const char *media_reset_cause(uint32_t *raw) {
+    uint32_t r = powman_hw->chip_reset;
+    if (raw != NULL) {
+        *raw = r;
+    }
+
+    /*
+     * Ordered by how much they matter, not by bit position: the two that
+     * indicate a hardware problem are reported even if a benign flag is also
+     * set, because these bits are read-only status and more than one can be
+     * standing from different past resets.
+     */
+    if (r & POWMAN_CHIP_RESET_HAD_BOR_BITS) {
+        return "BROWN-OUT (supply sagged below the threshold)";
+    }
+    if (r & POWMAN_CHIP_RESET_HAD_GLITCH_DETECT_BITS) {
+        return "SUPPLY GLITCH (glitch detector fired)";
+    }
+    if (r & (POWMAN_CHIP_RESET_HAD_WATCHDOG_RESET_PSM_BITS |
+             POWMAN_CHIP_RESET_HAD_WATCHDOG_RESET_SWCORE_BITS |
+             POWMAN_CHIP_RESET_HAD_WATCHDOG_RESET_POWMAN_BITS |
+             POWMAN_CHIP_RESET_HAD_WATCHDOG_RESET_POWMAN_ASYNC_BITS)) {
+        return "watchdog timeout";
+    }
+    if (r & POWMAN_CHIP_RESET_HAD_RUN_LOW_BITS) {
+        return "RUN pin pulled low (reset button)";
+    }
+    if (r & (POWMAN_CHIP_RESET_HAD_DP_RESET_REQ_BITS |
+             POWMAN_CHIP_RESET_HAD_HZD_SYS_RESET_REQ_BITS |
+             POWMAN_CHIP_RESET_HAD_RESCUE_BITS)) {
+        return "debugger";
+    }
+    if (r & POWMAN_CHIP_RESET_HAD_SWCORE_PD_BITS) {
+        return "switched-core powerdown";
+    }
+    if (r & POWMAN_CHIP_RESET_HAD_POR_BITS) {
+        return "power-on";
+    }
+    return "unknown";
 }
