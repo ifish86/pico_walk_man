@@ -403,7 +403,7 @@ Worth a deliberate test when M8 comes round, or opportunistically before then.
 
 ## M2 -- Disc and TOC
 
-Status: **insertion path verified on hardware. Removal/reinsertion still untested.**
+Status: **PASS on hardware. Milestone closed.**
 
 Acceptance (section 8): inserting an audio CD prints the track count and each
 track's start LBA and length in mm:ss; removing and reinserting the disc is
@@ -664,3 +664,61 @@ at startup. To distinguish: power the drive and let it settle *first*, then
 reset the board by hand and watch for a single banner. If the double banner
 only ever appears when the drive powers up alongside the board, it is the
 inrush. Adding bulk capacitance near the USB-A connector is the fix.
+
+### Confirmed run: removal and reinsertion
+
+```
+--- disc: 11 tracks ---                 (first read, as above)
+
+disc: sense 02/3a/02  NOT READY -> tray open
+disc: removed (tray open)
+disc: cached TOC discarded
+  ... 02/3a/02 repeated on every poll ...
+disc: spinning up...            (tray closing)
+disc: sense 02/3a/01  NOT READY -> no disc
+disc: no disc                   (tray closed empty)
+  ... 02/3a/01 repeated ...
+disc: sense 02/3a/02  NOT READY -> tray open
+disc: tray open
+  ... 02/3a/02 repeated ...
+disc: spinning up...            (x4, disc loaded)
+disc: sense 06/28/00  UNIT ATTENTION -> medium changed
+disc: medium changed
+disc: present and ready
+
+--- disc: 11 tracks ---                 (re-read, identical and correct)
+```
+
+**M2's acceptance criteria are met.** The eject is detected, the cached TOC is
+discarded, and reinsertion produces a *freshly read* TOC rather than a cached
+one -- the "cached TOC discarded" line is the proof that the second table came
+off the disc and not out of memory. Both reads agree, and both chain exactly
+onto the lead-out.
+
+Worth noting what the drive actually distinguishes, because it is more than
+expected: `02/3a/02` is tray open, `02/3a/01` is tray closed with no medium.
+The run above captures a tray closed empty by mistake and then reopened, and
+each step is reported correctly. `cd_sense.c` maps both ASCQ values to "no
+disc" for policy purposes while the raw triple is still printed, which turned
+out to be the right split.
+
+#### Defect found and fixed in this run: the sense line printed on every poll
+
+The log above is abridged with "repeated" markers. The real output printed
+`disc: sense 02/3a/02 NOT READY -> tray open` **twice a second for as long as
+the tray stayed open** -- thirty-odd identical lines in one idle stretch. The
+raw-sense `printf` sat before `set_disc_state()`, so it was unconditional,
+while only the state line was deduplicated.
+
+Harmless at M2's pace, but M3 streams continuously and this would bury any
+genuine message in it. Fixed by remembering the last triple and printing only
+when it changes. Keyed on the **raw triple rather than the classification**
+deliberately: `02/3a/00`, `02/3a/01` and `02/3a/02` all classify as "no disc"
+or "tray open" for policy, but the distinction between them is exactly the
+kind of thing worth seeing when a drive misbehaves. `last_sense_valid` is
+cleared when the drive goes away so a reattach reports afresh.
+
+The spin-up path already had its own 2 s rate limit and was unaffected.
+
+**M2 is closed.** Carried forward to M3: the TinyUSB retry loop (see below),
+the unreachable `tuh_umount_cb()` path, and the unexplained startup reset.

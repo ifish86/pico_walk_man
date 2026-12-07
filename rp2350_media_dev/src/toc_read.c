@@ -172,6 +172,17 @@ static cd_media_status_t disc_state = CD_MEDIA_OTHER_ERROR;
 static bool              disc_state_valid;
 static uint32_t          last_spinup_log_ms;
 
+/* The last sense triple reported, so a steady condition is announced once
+ * rather than twice a second. A drive sitting with its tray open answers
+ * 02/3a/02 to every single poll; printing that every time buries anything
+ * else and would flood the console during M3 streaming. Keyed on the raw
+ * triple, not the classification, so a genuinely new code is still shown
+ * even when it classifies the same way (02/3a/01 "tray closed, no medium"
+ * vs 02/3a/00 "medium not present" both mean no disc, but the distinction
+ * is worth seeing). */
+static uint8_t last_sense[3];
+static bool    last_sense_valid;
+
 static bool     toc_valid;
 static cd_toc_t toc;
 
@@ -347,6 +358,15 @@ static void handle_sense_done(uint8_t daddr, uint8_t status) {
 
     cd_media_status_t media = cd_sense_classify(key, asc, ascq);
 
+    bool sense_is_new = !last_sense_valid ||
+                        last_sense[0] != key ||
+                        last_sense[1] != asc ||
+                        last_sense[2] != ascq;
+    last_sense[0] = key;
+    last_sense[1] = asc;
+    last_sense[2] = ascq;
+    last_sense_valid = true;
+
     /* Spin-up is normal and noisy; rate-limit it rather than treating each
      * "becoming ready" as a state change worth a line. */
     if (media == CD_MEDIA_BECOMING_READY) {
@@ -367,8 +387,10 @@ static void handle_sense_done(uint8_t daddr, uint8_t status) {
         return;
     }
 
-    printf("disc: sense %02x/%02x/%02x  %s -> %s\n",
-           key, asc, ascq, cd_sense_key_str(key), cd_media_status_str(media));
+    if (sense_is_new) {
+        printf("disc: sense %02x/%02x/%02x  %s -> %s\n",
+               key, asc, ascq, cd_sense_key_str(key), cd_media_status_str(media));
+    }
 
     set_disc_state(media);
 
@@ -445,6 +467,7 @@ static void handle_event(const m2_event_t *ev) {
                 in_flight = OP_NONE;
                 toc_valid = false;
                 disc_state_valid = false;
+                last_sense_valid = false;
                 printf("usb: drive gone; waiting for another\n");
             }
             break;
