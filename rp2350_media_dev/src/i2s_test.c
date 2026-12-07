@@ -344,8 +344,10 @@ int main(void) {
     printf("buffers   : 2 x %u frames (%u words, %u bytes), %lu.%02lu ms each\n",
            (unsigned)MEDIA_I2S_HALF_FRAMES, (unsigned)MEDIA_I2S_HALF_WORDS,
            (unsigned)(MEDIA_I2S_HALF_WORDS * 4u),
-           (unsigned long)((MEDIA_I2S_HALF_FRAMES * 100000ull / MEDIA_I2S_FS_MILLIHZ) / 100u),
-           (unsigned long)((MEDIA_I2S_HALF_FRAMES * 100000ull / MEDIA_I2S_FS_MILLIHZ) % 100u));
+           /* Hundredths of a millisecond: frames / fs_hz * 1000 ms * 100,
+            * and fs is in millihertz, so the numerator is frames * 1e8. */
+           (unsigned long)((MEDIA_I2S_HALF_FRAMES * 100000000ull / MEDIA_I2S_FS_MILLIHZ) / 100u),
+           (unsigned long)((MEDIA_I2S_HALF_FRAMES * 100000000ull / MEDIA_I2S_FS_MILLIHZ) % 100u));
 
     /* The table needs sin(); build it on core 0 before core 1 starts, so no
      * floating point ever runs in the audio path. */

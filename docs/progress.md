@@ -1826,3 +1826,104 @@ corruption, and nothing on the host can tell us.
 | `stop` then `play` | starts from track 1 again |
 | a full disc | plays to `end of audio` with 0 underruns and 0 drops |
 | track boundaries | no click, gap or repeated audio at a boundary |
+
+### First hardware run: it plays, with zero underruns
+
+4 minutes 24 seconds of continuous playback from the disc, through the ring,
+through I2S, to the DAC. Every status line read `underruns 0/0/0`.
+
+```
+play: track 1, LBA 0..215435 (47:52 of audio to the end of the span)
+buffering: track 1 00:00/04:11  ring 0%  underruns 0/0/0
+play: buffered 160 sectors, starting
+playing: track 1 00:01/04:11  ring 11%  underruns 0/0/0
+...
+playing: track 1 00:11/04:11  ring 99%  underruns 0/0/0
+...
+playing: track 1 04:11/04:11  ring 100%  underruns 0/0/0
+playing: track 2 00:01/04:32  ring 100%  underruns 0/0/0
+```
+
+What that settles, none of which a host test could:
+
+- **The XIP cache coherency argument in `cd_ring.h` holds.** This was the
+  first time core 1 read PSRAM while core 0 wrote it, and it was load-bearing
+  for the whole design. 19,800 sectors crossed that boundary with no audible
+  corruption and no underrun.
+- **The buffer fills and stays full.** 0% to 99% in 11 seconds, then pinned at
+  99-100% for four minutes. The producer is comfortably ahead -- which is the
+  whole point of the EPX fix, since at the old 64 kB/s ceiling this would have
+  starved immediately.
+- **The track boundary is gapless.** `track 1 04:11` to `track 2 00:01` with
+  the ring still at 100% and no underrun, no click and nothing audible. That
+  is the span design doing what was claimed: nothing happens at a boundary, so
+  there was nothing to get wrong.
+- **The half buffer is 13.33 ms**, as designed. 53.470 s of M4 tone over 4010
+  fills is 13.334 ms per fill, which also confirms the frame rate end to end.
+
+M4's counters from the same session: 2,357,880 frames (53.470 s), 4010 fills,
+`starved 0`, `late 0`.
+
+### Two bugs in the output, both mine
+
+**The report printed zeroes.** `played 00:00 of audio (0 sectors)` and
+`pushed 0`, beside an I2S frame count of 267.404 s. `transport_stop()` called
+`cd_ring_reset()` -- which zeroes the counters -- *before*
+`report_playback()`, so the report measured the ring it had just emptied. The
+I2S frame count was the only figure in it that does not come from the ring,
+and so the only reason the contradiction was visible at all. Fixed by
+reporting first and resetting after.
+
+**The M4 banner said `0.01 ms each` where it should say `13.33 ms`.** The
+half-buffer duration in hundredths of a millisecond is `frames * 1e8 /
+fs_millihz`; it was written with `1e5`. The buffers were always 13.33 ms --
+the figure was wrong, not the buffers, as the 4010 fills above confirm
+independently. Fixed.
+
+### One finding, measured, which is M6's first job
+
+`drive 19422 commands` for 23,299 sectors is **1.20 sectors per command**. At
+the configured chunk of 16 it should be about 1,456 commands -- so 13.3x more
+commands than necessary, issued at 72.6 per second.
+
+The cause is `cd_read_plan_chunk(remaining, ring_free, pref)` doing exactly
+what it was asked. Once the ring is full it stays full, the consumer frees one
+sector every 13.3 ms, and `ring_free` is therefore almost always 1 or 2 -- so
+the planner correctly returns 1 or 2, and the drive is read one sector at a
+time, forever, in lockstep with playback.
+
+Nothing audible comes of it: zero underruns, ring pinned at 100%. But it is
+the opposite of what the buffer is for. The drive never rests, which for a
+battery-powered Discman-style player is the thing that matters, and it is
+precisely what section 8's M6 criterion asks for: "the drive idles while the
+buffer drains".
+
+So this is not a defect to patch here -- it is the measurement M6 exists to
+fix, now with a baseline:
+
+| | now (M5) | M6 target |
+|---|---|---|
+| commands for a 47:52 disc | ~160,000 extrapolated | ~12,000 |
+| sectors per command | 1.20 | 16 |
+| drive duty cycle | continuous | bursts, idle between |
+
+The fix is the hysteresis already written and host-tested in
+`cd_ring_policy_next()` (50% low, 95% high watermarks), which M5 does not
+consult. A minimum-chunk rule -- do not submit unless the planner can offer a
+full `chunk_pref`, or the span is ending -- falls out of the same change.
+
+### M5 acceptance: partly met
+
+| Criterion | Status |
+|---|---|
+| A disc plays from the ring through I2S | **met** -- 4:24, `underruns 0/0/0` |
+| No audible glitches | **met** for 4:24, including a track boundary |
+| `play` works from the console | **met** |
+| `stop` works from the console | **met** |
+| `pause` works from the console | not yet exercised |
+| `next` works from the console | not yet exercised |
+| `prev` works from the console | not yet exercised |
+| A full disc end to end | not yet exercised |
+
+`epx 1 conflicts` is the known `msc_host.c` race at disc insertion, unchanged
+from M3 and still the one real defect left in the USB path.

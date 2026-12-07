@@ -413,14 +413,22 @@ static void transport_stop(const char *why) {
     producer_done = true;
     disc_set_polling(true);
 
+    /*
+     * Report before resetting. cd_ring_reset() zeroes the very counters the
+     * report is made of, so reporting after it printed "played 00:00 of audio
+     * (0 sectors), pushed 0" beside an I2S frame count of four and a half
+     * minutes -- the one part of the report that does not come from the ring,
+     * and so the only reason it was obvious.
+     */
+    if (why) {
+        printf("play: stopped (%s)\n", why);
+        report_playback(why);
+    }
+
     if (!quiet) {
         printf("play: WARNING core 1 did not go quiet; ring left alone\n");
     } else {
         cd_ring_reset();
-    }
-    if (why) {
-        printf("play: stopped (%s)\n", why);
-        report_playback(why);
     }
     span_gen++;
     span_track = CD_PLAYER_NO_TRACK;
