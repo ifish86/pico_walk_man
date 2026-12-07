@@ -148,13 +148,25 @@ static void report_read(void) {
     printf("\n");
 }
 
-/* Drain the ring through the real consumer path. Returns sectors drained. */
+/* Drain the ring through the real consumer path. Returns sectors drained.
+ *
+ * Asks cd_ring_level() first rather than popping until it fails. A failed pop
+ * counts an underrun, and read_task() runs this hundreds of thousands of
+ * times a second, so the speculative pop logged ~7 million underruns across a
+ * 20 s read -- which made the one counter that will matter in M4 and M6
+ * useless. An underrun should mean the consumer starved, not that the main
+ * loop asked when the ring happened to be empty. */
 static uint32_t drain_ring(uint32_t max_sectors) {
-    uint32_t n = 0;
-    while (n < max_sectors && cd_ring_pop_i2s(drain_scratch)) {
-        n++;
+    uint32_t avail = cd_ring_level();
+    if (avail > max_sectors) {
+        avail = max_sectors;
     }
-    return n;
+    for (uint32_t i = 0; i < avail; i++) {
+        if (!cd_ring_pop_i2s(drain_scratch)) {
+            return i; /* producer is the only writer, so this should not happen */
+        }
+    }
+    return avail;
 }
 
 static void stop_read(const char *why) {

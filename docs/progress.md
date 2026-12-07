@@ -907,3 +907,136 @@ device is enumerating, and see "Carried forward" below.
 - The unexplained startup reset from M2 is still unexplained.
 - `toc_read.c` is superseded by `disc.c` + `sector_read.c`; delete it at M5
   rather than maintaining two copies of the same logic.
+
+### M3 first hardware run: throughput is 54 kB/s, and that is a hard ceiling
+
+```
+read: track 2, LBA 18837..39266 (20430 sectors, 04:32), stream mode, 16 sectors/cmd
+  sectors ok   464        retries 0        short xfers 0
+  commands     30  (16 sectors/cmd requested)
+  bytes        1091328    elapsed 19993 ms
+  throughput   54 kB/s  (0.05 MB/s, 0.3x)
+  ring         pushed 464 popped 464 drops 0 underruns 7051790
+```
+
+The read itself is **correct** -- zero retries, zero bad sectors, zero short
+transfers, pushed equals popped, no drops. The error handling is untested
+because nothing went wrong. What is wrong is the rate: **0.3x**, where 1x
+CD-DA is 176.4 kB/s and real-time playback needs at least that.
+
+#### Root cause: host bulk runs at one 64-byte packet per USB frame
+
+The arithmetic pins it down exactly. 30 commands in 19993 ms is **666 ms per
+command**. Each command moves 16 x 2352 = 37632 bytes, which at a 64-byte max
+packet size is **588 packets**. At one packet per 1 ms frame that is 588 ms,
+plus the CBW, the CSW and command turnaround -- 666 ms. The measured
+54.6 kB/s is 85% of the 64 kB/s that one-packet-per-frame allows, the
+remaining 15% being that same per-command overhead.
+
+Reading the port confirms it. Note that the directory is `portable/raspberrypi/rp2040/`
+but this **is** the code running on the RP2350: the USB controller is the same
+IP block and the SDK uses one port for both. Verified from the build itself --
+`sector_read` compiles `hcd_rp2040.c.o` and `rp2040_usb.c.o` with
+`CFG_TUSB_MCU=OPT_MCU_RP2040` and `PICO_RP2350=1`.
+
+`_hw_endpoint_allocate()` sends everything that is not a control transfer to
+the hardware's "interrupt" endpoint slots:
+
+```c
+if ( transfer_type != TUSB_XFER_CONTROL ) {
+  ep = _next_free_interrupt_ep();
+  ...
+  ep->hw_data_buf = &usbh_dpram->epx_data[64 * (ep->interrupt_num + 2)];
+}
+```
+
+64 bytes of DPRAM each, single buffered. `hw_endpoint_start_next_buffer()`
+then says so outright:
+
+```c
+// Also, Host mode "interrupt" endpoint hardware is only single buffered,
+// NOTE2: Currently Host bulk is implemented using "interrupt" endpoint
+bool const force_single = (!is_host && !tu_edpt_dir(ep->ep_addr)) ||
+                          (is_host && tu_edpt_number(ep->ep_addr) != 0);
+```
+
+and `hcd_edpt_xfer()` shows why that caps the rate:
+
+```c
+// If a normal transfer (non-interrupt) then initiate using
+// sie ctrl registers. Otherwise interrupt ep registers should
+// already be configured
+if ( ep == &epx ) {
+  hw_endpoint_xfer_start(ep, buffer, buflen);
+  ...
+  usb_hw->sie_ctrl = flags;     /* START_TRANS: hardware runs packets back to back */
+} else {
+  hw_endpoint_xfer_start(ep, buffer, buflen);   /* periodic scheduler, 1 per interval */
+}
+```
+
+An endpoint on `epx` is kicked by `SIE_CTRL.START_TRANS` and the hardware
+streams packets back to back, double buffered. An endpoint on an interrupt
+slot is instead serviced by the periodic scheduler, one buffer per interval --
+and since a bulk descriptor carries `bInterval = 0`, `_hw_endpoint_init()`
+leaves the interval field at 0, which is every frame:
+
+```c
+if ( bmInterval ) {
+  ep_reg |= (uint32_t) ((bmInterval - 1) << EP_CTRL_HOST_INTERRUPT_INTERVAL_LSB);
+}
+```
+
+**64 bytes per 1 ms frame = 64 kB/s, and no chunk size can change it.**
+Raising `chunk` only amortises the CBW/CSW overhead across more packets; it
+cannot make the scheduler issue more than one packet per frame. This also
+means the `chunk 1` vs `chunk 16` comparison I asked for would have measured
+almost nothing, and the 27-sector ceiling is irrelevant at this rate.
+
+#### What this blocks
+
+| | Rate | Status |
+|---|---|---|
+| Measured | 54.6 kB/s (0.3x) | |
+| One-packet-per-frame ceiling | 64 kB/s (0.36x) | the wall we are against |
+| 1x CD-DA, real-time playback | 176.4 kB/s | **3.2x more than we have** |
+| 2x, the M3/M6 target | 352.8 kB/s | 6.5x more |
+| Full-speed bulk, practical | ~1000 kB/s | what the bus could do |
+
+This is not a tuning problem, and it is not something the PSRAM buffer can
+paper over. The anti-skip design assumes the drive refills faster than
+playback drains; below 1x the ring only ever empties, so after 46.6 s of
+pre-buffered audio it starves. **M4 onward cannot work until this is fixed.**
+
+#### The fix, and why epx is the way
+
+Route bulk through `epx`, the path that uses `START_TRANS`. It is double
+buffered and the hardware runs packets back to back within a frame, which is
+how the RP2350 host is meant to do bulk at all. Expect close to full-speed
+bulk, which makes 2x comfortable and 4x plausible.
+
+The cost is that `epx` is currently the control endpoint, so bulk and control
+would share it and must be serialised. Our SCSI commands are already strictly
+one at a time, and enumeration is finished before any reading starts, so for a
+single drive this is manageable -- but it is a real constraint to design
+around, not a free change.
+
+Options, in the order I would try them:
+
+1. **Vendor and patch the two port files** (`hcd_rp2040.c`, `rp2040_usb.c`)
+   into this tree and build them instead of the SDK's copies, changing
+   `_hw_endpoint_allocate()` to put bulk on `epx`. Keeps `/home/chris/pico-sdk`
+   pristine, survives an SDK update, and is scoped to this project.
+2. **Check whether a newer TinyUSB fixes it upstream.** The SDK bundles
+   0.18.0; this is a known weak spot and worth confirming before writing a
+   patch by hand.
+3. **Patch the SDK in place.** Fastest, but it is lost on SDK update and
+   silently changes every other project on this machine. Not recommended.
+
+#### Also fixed in this run
+
+`underruns 7051790`. `drain_ring()` popped until the pop failed, and a failed
+pop counts an underrun; `read_task()` runs hundreds of thousands of times a
+second, so a 20 s read logged 7 million of them. That made the one counter
+M4 and M6 depend on worthless. It now asks `cd_ring_level()` first and pops
+only what is there, so an underrun once again means the consumer starved.
