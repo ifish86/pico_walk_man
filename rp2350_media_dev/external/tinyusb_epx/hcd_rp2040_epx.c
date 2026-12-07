@@ -95,6 +95,12 @@ static struct hw_endpoint *epx_owner = &epx;
 // runs one SCSI command at a time. Exported so firmware can check.
 uint32_t hcd_rp2040_epx_conflicts = 0;
 
+// Endpoint addresses involved in the FIRST conflict, which is the one worth
+// diagnosing -- it says whether control collided with bulk, or bulk IN with
+// bulk OUT. Both stay 0 while the count is 0.
+uint8_t hcd_rp2040_epx_conflict_holder = 0;
+uint8_t hcd_rp2040_epx_conflict_wanted = 0;
+
 // Leftover "buffer available" bits cleared before starting a transfer on EPX.
 // See hcd_edpt_xfer(). Exported so firmware can check.
 uint32_t hcd_rp2040_epx_stale_avail = 0;
@@ -466,6 +472,8 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   epx_owner = &epx;
   hcd_rp2040_epx_conflicts = 0;
   hcd_rp2040_epx_stale_avail = 0;
+  hcd_rp2040_epx_conflict_holder = 0;
+  hcd_rp2040_epx_conflict_wanted = 0;
 
   // Enable in host mode with SOF / Keep alive on
   usb_hw->main_ctrl = USB_MAIN_CTRL_CONTROLLER_EN_BITS | USB_MAIN_CTRL_HOST_NDEVICE_BITS;
@@ -651,6 +659,11 @@ bool hcd_edpt_xfer(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr, uint8_t * 
     {
       if ( epx_owner->active )
       {
+        if ( hcd_rp2040_epx_conflicts == 0 )
+        {
+          hcd_rp2040_epx_conflict_holder = epx_owner->ep_addr;
+          hcd_rp2040_epx_conflict_wanted = ep_addr;
+        }
         hcd_rp2040_epx_conflicts++;
         TU_LOG(1, "WARN: epx busy with ep %02X, refusing ep %02X\r\n",
                epx_owner->ep_addr, ep_addr);

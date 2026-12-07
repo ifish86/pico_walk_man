@@ -33,4 +33,14 @@ extern uint32_t hcd_rp2040_epx_conflicts;
  */
 extern uint32_t hcd_rp2040_epx_stale_avail;
 
+/*
+ * The two endpoint addresses involved in the first conflict, or 0 and 0 if
+ * there has not been one. Which pair collided is the whole diagnosis: a
+ * control address (0x00 or 0x80) against a bulk one means the USB stack and
+ * the application both wanted the bus, while bulk IN against bulk OUT means
+ * two SCSI commands overlapped.
+ */
+extern uint8_t hcd_rp2040_epx_conflict_holder;
+extern uint8_t hcd_rp2040_epx_conflict_wanted;
+
 #endif

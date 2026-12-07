@@ -90,6 +90,12 @@ static uint32_t stat_retries;
 static uint32_t stat_short_xfers;
 static uint32_t stat_cmds;
 static uint32_t stat_crc;
+#if MEDIA_TINYUSB_EPX_BULK
+/* Snapshot of the driver's cumulative conflict count when this read began,
+ * so the report can separate conflicts caused by reading from ones that
+ * happened earlier, during enumeration and spin-up. */
+static uint32_t stat_epx_conflicts_at_start;
+#endif
 static uint32_t next_progress_ms;
 
 /* Staging buffer for one READ CD command. Sized to the hard ceiling so the
@@ -151,9 +157,14 @@ static void report_read(void) {
     /* Should always be zero. Anything else means a control transfer and a
      * bulk transfer wanted the shared EPX hardware at the same moment and
      * one of them was refused, which would show up as a failed command. */
-    printf("  epx          conflicts %lu  stale avail %lu\n",
+    printf("  epx          conflicts %lu this read, %lu since boot; stale avail %lu\n",
+           (unsigned long)(hcd_rp2040_epx_conflicts - stat_epx_conflicts_at_start),
            (unsigned long)hcd_rp2040_epx_conflicts,
            (unsigned long)hcd_rp2040_epx_stale_avail);
+    if (hcd_rp2040_epx_conflicts > 0) {
+        printf("               first conflict: ep %02x held it, ep %02x refused\n",
+               hcd_rp2040_epx_conflict_holder, hcd_rp2040_epx_conflict_wanted);
+    }
 #endif
 
     if (stat_sectors_bad == 0 && stat_retries == 0 && stat_short_xfers == 0) {
@@ -358,7 +369,15 @@ static void read_task(void) {
 
 /* --- Commands --- */
 
-static bool start_read(uint8_t track_no, read_mode_t mode) {
+/*
+ * Start a read. `limit` caps it at that many sectors from the track's start;
+ * 0 reads the whole track.
+ *
+ * The limit exists so a read is repeatable. Comparing the CRC32 of one run
+ * against another only means something if both covered exactly the same
+ * sectors, and stopping a read by hand never lands on the same sector twice.
+ */
+static bool start_read(uint8_t track_no, read_mode_t mode, uint32_t limit) {
     const cd_toc_t *t = disc_toc();
     if (!t) {
         printf("read: no TOC yet. Insert a disc and wait for it to be read.\n");
@@ -387,6 +406,9 @@ static bool start_read(uint8_t track_no, read_mode_t mode) {
     read_track = track_no;
     lba_next = tr->start_lba;
     lba_end = tr->start_lba + tr->length_sectors;
+    if (limit > 0 && limit < tr->length_sectors) {
+        lba_end = tr->start_lba + limit;
+    }
     isolate_until_lba = 0;
     sector_attempts = 0;
     in_flight_sectors = 0;
@@ -398,6 +420,9 @@ static bool start_read(uint8_t track_no, read_mode_t mode) {
     stat_short_xfers = 0;
     stat_cmds = 0;
     stat_crc = 0;
+#if MEDIA_TINYUSB_EPX_BULK
+    stat_epx_conflicts_at_start = hcd_rp2040_epx_conflicts;
+#endif
     stat_start_ms = to_ms_since_boot(get_absolute_time());
     next_progress_ms = stat_start_ms + PROGRESS_INTERVAL_MS;
 
@@ -405,11 +430,13 @@ static bool start_read(uint8_t track_no, read_mode_t mode) {
      * with every chunk and halve the throughput we are trying to measure. */
     disc_set_polling(false);
 
+    uint32_t want = lba_end - lba_next;
     char len_str[8];
-    cd_format_mmss(tr->length_sectors, len_str, sizeof(len_str));
-    printf("read: track %u, LBA %lu..%lu (%lu sectors, %s), %s mode, %lu sectors/cmd\n",
+    cd_format_mmss(want, len_str, sizeof(len_str));
+    printf("read: track %u, LBA %lu..%lu (%lu sectors, %s)%s, %s mode, %lu sectors/cmd\n",
            track_no, (unsigned long)lba_next, (unsigned long)(lba_end - 1),
-           (unsigned long)tr->length_sectors, len_str,
+           (unsigned long)want, len_str,
+           want < tr->length_sectors ? " [limited]" : "",
            mode == MODE_FILL ? "fill" : "stream", (unsigned long)chunk_pref);
     return true;
 }
@@ -517,7 +544,7 @@ static void cmd_help(void) {
         "  toc               reprint the cached TOC\n"
         "  speed <mult>      SET CD SPEED, e.g. `speed 2` for 2x\n"
         "  chunk <n>         sectors per READ CD, 1..%u\n"
-        "  read <track>      stream a whole track through the ring, draining\n"
+        "  read <track> [n]  stream a track through the ring, draining; n caps it\n"
         "  fill <track>      read into the ring without draining, until full\n"
         "  dump <lba> [n]    hex-dump n sectors for tools/cdcmp.py (default %u)\n"
         "  stats             ring and disc state\n"
@@ -607,13 +634,16 @@ static void run_line(void) {
         }
     } else if (word_is(&p, "read")) {
         if (next_u32(&p, &a)) {
-            (void)start_read((uint8_t)a, MODE_STREAM);
+            if (!next_u32(&p, &b)) {
+                b = 0; /* whole track */
+            }
+            (void)start_read((uint8_t)a, MODE_STREAM, b);
         } else {
-            printf("usage: read <track>\n");
+            printf("usage: read <track> [sectors]\n");
         }
     } else if (word_is(&p, "fill")) {
         if (next_u32(&p, &a)) {
-            (void)start_read((uint8_t)a, MODE_FILL);
+            (void)start_read((uint8_t)a, MODE_FILL, 0);
         } else {
             printf("usage: fill <track>\n");
         }

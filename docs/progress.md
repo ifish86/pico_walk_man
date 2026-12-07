@@ -1144,3 +1144,85 @@ Note that `usb_enum` and `toc_read` now build against the patched port too,
 since there is one USB stack per project. M2's acceptance does not depend on
 bulk throughput, so this does not reopen it, but it does mean `toc_read` is
 running different transfer code than when it passed.
+
+### M3 second hardware run: 483 kB/s, 8.8x faster
+
+The patch works.
+
+| | Rate | vs 1x |
+|---|---|---|
+| Stock port | 54.6 kB/s | 0.3x |
+| Patched, `speed 2` | 461 kB/s | 2.6x |
+| Patched, `speed 4` | 483 kB/s | 2.7x |
+
+Clean both times: 0 retries, 0 bad sectors, 0 short transfers, 0 ring drops,
+0 underruns, pushed == popped. **2.7x clears the 1x playback floor and the 2x
+target in section 6**, so the anti-skip ring can now actually fill: it drains
+at 1x while the drive refills at 2.7x, a net gain of 1.7x, which fills 3499
+sectors (46.6 s of audio) from empty in about 27 s. M4 is unblocked.
+
+`SET CD SPEED` barely mattered -- 2x gave 461 and 4x gave 483 -- so the
+limit is now us, not the drive. Where the remaining time goes, from the 4x
+run: 279 commands in 21656 ms is 77.6 ms per command, each 588 packets of 64
+bytes. Full-speed bulk fits 19 packets in a 1 ms frame, so the wire needs
+only 31 ms; we are getting about 7.6 packets per frame. With double
+buffering that is 294 interrupts per command, 264 us apiece, of which the
+two packets are about 85 us of wire time. The other 180 us is interrupt
+latency, the byte-at-a-time `unaligned_memcpy` of 128 bytes out of DPRAM,
+and the handler executing from flash over XIP.
+
+So there is roughly 2.5x more available if it is ever wanted, and the cheap
+lever is `PICO_RP2040_USB_FAST_IRQ=1`, which moves the USB interrupt path
+into RAM. Not doing it now: 2.7x already beats the target, and it is better
+to spend the headroom budget once M4 shows what the I2S path costs.
+
+#### `epx conflicts 1` -- not zero, and worth understanding
+
+I said this counter should always read zero. It read 1.
+
+It is cumulative since `hcd_init()`, and both reports showed 1, so the
+second read added none. Across 549 commands of steady-state reading at
+480 kB/s there were zero conflicts. The one event happened before or at the
+start of the first read.
+
+The likely cause is a collision this patch exposed rather than created.
+TinyUSB's unbounded TUR/REQUEST SENSE loop (found in M2, still unfixed)
+runs during spin-up at the same time as `disc.c`'s own 500 ms TUR poll. Both
+submit SCSI commands through `msc_host.c`. If TinyUSB's REQUEST SENSE data
+phase is in flight on bulk IN when our TUR's CBW is submitted on bulk OUT,
+that is two endpoints wanting EPX at once. Under the stock port they sat on
+separate interrupt slots, so both could be in flight and nothing complained
+-- though `msc_host.c` keeps a single `stage` field for the whole device, so
+two overlapping commands were never actually safe there either. The refusal
+is the better outcome: the alternative is a corrupted transfer.
+
+That is a hypothesis, not a finding. The driver now records the endpoint
+addresses of the first conflict, and the read report prints them, because
+which pair collided settles it: a control address (0x00 or 0x80) against a
+bulk one means the USB stack and the application overlapped, while bulk IN
+against bulk OUT means two SCSI commands did. The report also now separates
+conflicts during this read from the total since boot.
+
+#### A repeatable read, because the first two runs were not comparable
+
+Both runs were stopped by hand, at 4304 and 4448 sectors, so their CRCs
+(`383a2a29`, `51f68890`) cover different byte ranges and cannot be compared
+to each other or to the pre-patch `2f00c30c`. **No correctness check has
+actually happened yet** -- only "no errors reported", which is not the same
+thing as "the right bytes".
+
+`read <track> [sectors]` now takes an optional sector limit, so the same
+byte range can be read twice. The pre-patch number was track 2, 464 sectors,
+16 per command, giving `2f00c30c`. `chunk 16` then `read 2 464` must
+reproduce exactly that, which is the decisive test: identical bytes at nine
+times the rate means the data toggle, the double buffering and the EPX
+hand-off are all correct. Repeating it with `chunk 27` covers the
+chunk-boundary arithmetic, since 464 is not a multiple of 27.
+
+#### M3 acceptance: still open
+
+- [x] reads with READ CD into the ring; console reports throughput, retries, errors
+- [ ] **a full track read to completion** -- both runs were stopped early
+- [ ] **`tools/cdcmp.py` against a known rip** -- `dump` is still untested on hardware
+- [ ] the retry, isolation and silence-substitution paths are still untested,
+      since nothing has gone wrong yet
