@@ -58,6 +58,40 @@ Consequences for firmware:
   contiguous 2-bit side-set base.
 - Nothing goes on I2C1 but the display, so there is no address clash.
 
+## USB-A VBUS: insufficient as designed. Bodged.
+
+**Measured: the test drive draws over 1 A at spin-up.** As designed, the
+USB-A VBUS rail reaches the socket through a BAT20J Schottky with no current
+limit, and the drive would not spin up.
+
+A Schottky's forward drop grows with current, so at an amp or more the USB-A
+rail sags well below the 4.4 V a port is required to provide. That alone is a
+sufficient explanation for a drive that spins down and retries instead of
+starting -- no firmware fault involved.
+
+**Bodge in place:** a wire from the 3 A USB-C input's 5 V directly to USB-A
+5 V, bypassing the Schottky. The drive now spins up.
+
+Consequences of the bodge, which are worth keeping in mind:
+
+- The USB-A rail now sits at roughly 5 V instead of about 4.6 V. Good.
+- **The Schottky's reverse-current protection is gone**: the USB-C input rail
+  and the USB-A VBUS rail are now tied together directly.
+- **There is still no current limit, and now no series element either.** A
+  short on the USB-A socket is a short straight across a 3 A supply, with
+  nothing in between. Treat the USB-A connector as unprotected.
+- The USB-C source now carries the drive's inrush on top of the whole board.
+  A 3 A supply covers it, but a weaker one will brown out the RP2350 during
+  spin-up rather than merely failing to start the drive.
+- Extra bulk capacitance near the USB-A connector would soften the inrush, if
+  this becomes a board revision rather than a bodge.
+
+Note on the USB descriptor: the drive declares `bMaxPower = 1`, i.e. **2 mA**.
+That field is in 2 mA units in a `uint8_t`, so 510 mA is the most any USB 2.0
+device can declare -- a drive needing an amp physically cannot state its real
+requirement there. The declared figure is advisory at best and in this case
+is pure fiction. Do not use it to size a rail.
+
 ## Still unrecorded
 
 - The core module's LED pin. Until it is known,

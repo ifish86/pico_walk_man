@@ -32,7 +32,7 @@ The firmware is written in C against the official Raspberry Pi Pico SDK (CMake),
 | Debug | Second Pico running debugprobe firmware: SWD plus UART |
 | Console UART | UART0, TX GPIO0, RX GPIO1, routed to the debug probe when both SW5 switches are set to UART |
 | Display | I2C screen on connector J9, on I2C1: SDA GPIO2, SCL GPIO3. The M1 OLED footprint shares the same bus (pullups come from the display module) |
-| USB-A VBUS | +5 V rail after a BAT20J Schottky (about 4.6 V), **no current limit** |
+| USB-A VBUS | As designed: +5 V after a BAT20J Schottky (about 4.6 V), **no current limit**. **Insufficient** -- the test drive draws over 1 A at spin-up and would not start. **Bodged**: 3 A USB-C 5 V wired straight to USB-A 5 V, bypassing the Schottky. See `docs/hardware.md` |
 | GPIO headers | J3 / J4 / J5 break out most GPIOs. J4 pin 26 is GPIO47 (PSRAM CS): never use it |
 | I2S DAC | PCM5102A module, 3-wire (LRCK, BCK, DIN), no MCLK. Hardware mode, no I2C. Its **SCK pin is the master clock input and must be tied to GND** to select the internal PLL; it is not a serial clock |
 | I2S pins | DATA **GPIO9** (J3 pin 11), BCLK **GPIO10** (J3 pin 14), LRCLK **GPIO11** (J3 pin 15), GND on J3 pins 12/13. LRCLK must stay BCLK + 1 for PIO side-set |
@@ -159,7 +159,7 @@ Each milestone ends with a buildable firmware and a short note in `docs/progress
 ## 9. Known hardware issues (do not try to work around in firmware unless noted)
 
 - **RM2 radio**: VDDIO, BT_ON, and nIRQ are only on header J6 and need bodge wires before Wi-Fi or Bluetooth will work. The 470 ohm series resistor on DO is missing. Leave the radio out of this project.
-- **USB-A power**: VBUS sits behind a Schottky (about 4.6 V) with no current limit. The test drive is a **bus-powered** DVD drive, which can draw around 1 A at spin-up. Expect possible brown-outs, failed spin-up, or the drive disconnecting during seeks. If that happens, test through a powered hub before debugging firmware. Firmware must report a disconnect on the console and recover cleanly when the drive comes back.
+- **USB-A power**: **confirmed insufficient as designed, and bodged.** VBUS reached the socket through a BAT20J Schottky with no current limit. The test drive measures **over 1 A at spin-up** and would not start: a Schottky's forward drop grows with current, so at an amp the rail sags below the 4.4 V a port must provide. A wire now runs from the 3 A USB-C input's 5 V directly to USB-A 5 V, bypassing the Schottky, and the drive spins up. The bodge removes reverse-current protection and leaves the USB-A socket with no series element at all, so treat it as unprotected. Firmware must still report a disconnect on the console and recover cleanly when the drive comes back -- a marginal supply can still drop the drive mid-seek. Note the drive's own `bMaxPower` declares 2 mA, which is fiction; that field maxes out at 510 mA on USB 2.0 and cannot express an amp.
 - **Display address clash**: the J9 screen and the M1 OLED footprint share I2C1. If both are fitted and both answer at 0x3C, only one can be used.
 - **No ESD protection** on the USB data lines.
 - With native USB in host mode there is no USB serial. **All logging goes to UART0** (debug probe).

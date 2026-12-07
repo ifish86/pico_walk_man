@@ -214,13 +214,17 @@ static void report_interfaces(uint8_t daddr) {
         total = sizeof(cfg_buf);
     }
 
-    /* bMaxPower is in 2 mA units. A self-powered drive typically declares
-     * almost nothing here, which is a useful hint about the VBUS risk in
-     * proposal section 9. */
-    printf("  configuration   : %u interface(s), %s, declares %u mA\n",
+    /* bMaxPower is in 2 mA units in a uint8_t, so 510 mA is the most a USB 2.0
+     * device can state -- a drive needing an amp physically cannot declare it.
+     * Treat the number as advisory at best: our test drive declares 2 mA and
+     * measures over 1 A at spin-up. See docs/hardware.md. */
+    printf("  configuration   : %u interface(s), %s\n",
            cfg->bNumInterfaces,
-           (cfg->bmAttributes & 0x40u) ? "self-powered" : "bus-powered",
-           cfg->bMaxPower * 2u);
+           (cfg->bmAttributes & 0x40u) ? "self-powered" : "bus-powered");
+    printf("  declared power  : %u mA (bMaxPower=%u, 2 mA units; 510 mA is the\n"
+           "                    USB 2.0 maximum, so this field cannot describe\n"
+           "                    a drive that needs an amp -- do not trust it)\n",
+           cfg->bMaxPower * 2u, cfg->bMaxPower);
 
     bool any_bot_scsi = false;
     bool any_mass_storage = false;

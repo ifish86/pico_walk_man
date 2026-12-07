@@ -261,11 +261,19 @@ Two notes carried into M2 and M3:
 - Endpoints are 64 bytes, the full-speed maximum, so the bandwidth estimate in
   the M0 notes holds: bulk tops out near 1.216 MB/s and realistically lands
   600-900 kB/s. Still target 2x.
-- The configuration descriptor declares only 2 mA. That is a common fiction
-  from bus-powered optical drives, so do **not** read it as proof the drive is
-  self-powered. It enumerated and mounted without trouble, which shows VBUS
-  holds at idle; spin-up under READ CD at M3 is the real test of the
-  unlimited 4.6 V rail from section 9.
+- **VBUS was not adequate as designed, and is now bodged.** The drive measures
+  **over 1 A at spin-up** and would not start through the BAT20J Schottky: the
+  forward drop grows with current, so at an amp the USB-A rail sags below the
+  4.4 V a port must provide. A wire from the 3 A USB-C input's 5 V straight to
+  USB-A 5 V bypasses the Schottky and the drive now spins up. Details and the
+  consequences -- no reverse protection, no series element, USB-A socket now
+  unprotected -- are in `docs/hardware.md`. This is why enumeration succeeded
+  while spin-up did not: idle draw was never the problem.
+- The descriptor's 2 mA claim is fiction and cannot be otherwise:
+  **`bMaxPower` is in 2 mA units in a `uint8_t`, so 510 mA is the ceiling on
+  USB 2.0** and a drive needing an amp has no way to declare it. The firmware
+  now prints the raw `bMaxPower` alongside the milliamp figure and says not to
+  trust it.
 
 ### Two bugs in the M1 firmware, found by reading its own output
 
