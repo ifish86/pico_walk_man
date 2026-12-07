@@ -638,14 +638,21 @@ static void console_task(void) {
 /* --- main --- */
 
 int main(void) {
-    /* Clock and PSRAM first: set_sys_clock_pll() reconfigures clk_peri, so
-     * stdio has to come after it or the UART divisor is wrong. */
+    /* Say something before touching the PLL or the PSRAM, so a hang in
+     * either cannot be silent. If this line appears and the next does not,
+     * the fault is in the clock or PSRAM setup; if neither appears, the
+     * firmware is not running or the console is not connected (check that
+     * both SW5 switches are set to UART). */
+    media_stdio_early();
+    printf("\n\n=== M3: sector reading ===\n");
+    printf("boot      : alive at %lu kHz; configuring clock and PSRAM...\n",
+           (unsigned long)(clock_get_hz(clk_sys) / 1000u));
+
     bool psram_ok = media_init_clock_and_psram();
 
-    stdio_init_all();
-    sleep_ms(100);
+    /* clk_peri moved with the system clock, so the UART divisor is stale. */
+    media_stdio_resync();
 
-    printf("\n\n=== M3: sector reading ===\n");
     printf("sys clock : %lu kHz\n", (unsigned long)(clock_get_hz(clk_sys) / 1000u));
     printf("PSRAM     : %s\n", psram_ok ? "initialised" : "NOT AVAILABLE");
 

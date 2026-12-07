@@ -36,4 +36,25 @@
  */
 bool media_init_clock_and_psram(void);
 
+/*
+ * Bring the console up at whatever clock the SDK runtime left us at.
+ *
+ * Call this BEFORE media_init_clock_and_psram(), so the firmware can say it
+ * is alive before touching the PLL or the PSRAM. Without it, a hang or fault
+ * in either is completely silent, and silence is indistinguishable from "not
+ * flashed", "wrong UART" or "SW5 is not set to UART" -- which wastes a lot of
+ * time on hardware that cannot be single-stepped.
+ */
+void media_stdio_early(void);
+
+/*
+ * Recompute the UART divisor after the system clock has changed.
+ *
+ * set_sys_clock_pll() reconfigures clk_peri, which is what clocks the UART,
+ * so a console brought up by media_stdio_early() is at the wrong baud rate
+ * afterwards and prints garbage. Call this once, straight after
+ * media_init_clock_and_psram().
+ */
+void media_stdio_resync(void);
+
 #endif
