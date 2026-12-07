@@ -115,6 +115,7 @@ set(CD_PURE_SOURCES
     src/cd_sense.c
     src/cd_crc32.c
     src/cd_read.c
+    src/cd_tone.c
 )
 
 # ---- M0: PSRAM fill / verify / throughput -------------------------------
@@ -205,10 +206,38 @@ target_link_libraries(sector_read
 target_compile_options(sector_read PRIVATE -Wall -Wextra)
 pico_add_extra_outputs(sector_read)
 
+# ---- M4: I2S output ------------------------------------------------------
+# Core 0 runs the console, core 1 owns the PIO, the DMA and DMA_IRQ_1.
+add_executable(i2s_test
+    src/i2s_test.c
+    src/board_init.c
+    src/cd_ring.c
+    src/i2s.c
+    ${CD_PURE_SOURCES}
+)
+
+# Generates i2s.pio.h, which src/i2s.c includes.
+pico_generate_pio_header(i2s_test ${CMAKE_CURRENT_LIST_DIR}/src/i2s.pio)
+
+target_include_directories(i2s_test PRIVATE src)
+
+target_link_libraries(i2s_test
+    pico_stdlib
+    pico_multicore
+    hardware_pio
+    hardware_dma
+    hardware_psram
+    hardware_clocks
+    hardware_xip_cache
+)
+
+target_compile_options(i2s_test PRIVATE -Wall -Wextra)
+pico_add_extra_outputs(i2s_test)
+
 # ---- stdio: UART0 to the debug probe for every target -------------------
 # No USB serial anywhere: the native USB port is the host port
 # (docs/project_proposal.md section 9).
-foreach(TGT psram_test usb_enum toc_read sector_read)
+foreach(TGT psram_test usb_enum toc_read sector_read i2s_test)
     pico_enable_stdio_uart(${TGT} 1)
     pico_enable_stdio_usb(${TGT} 0)
 endforeach()

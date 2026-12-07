@@ -1,0 +1,91 @@
+;
+; I2S master for the PCM5102A: 64 fs, 32-bit slots, standard (Philips) I2S.
+;
+; One state machine drives all three signals:
+;   out pin        -> DATA   (PICO_MEDIA_I2S_DATA_PIN,  GPIO9)
+;   side-set bit 0 -> BCLK   (PICO_MEDIA_I2S_BCLK_PIN,  GPIO10)
+;   side-set bit 1 -> LRCLK  (PICO_MEDIA_I2S_LRCLK_PIN, GPIO11)
+;
+; LRCLK must be BCLK + 1 so both come from one contiguous 2-bit side-set
+; base; that constraint is recorded in boards/rp2350_media_dev.h.
+;
+; Timing. Two instructions per BCLK period: the first drives BCLK low and
+; presents the next data bit, the second drives BCLK high, on which edge the
+; DAC latches it. 32 BCLK per slot, two slots per frame, so 128 PIO cycles
+; per frame. At 152.4 MHz with an integer clock divider of 27 that is
+; 44,097.22 Hz, 63 ppm below 44.1 kHz -- 0.28 s of drift over a 74-minute
+; disc, and inaudible. An integer divider matters more than the ppm here:
+; the PCM5102A has no MCLK and recovers its clock from BCLK with its own
+; PLL, so fractional-divider jitter would land straight on the DAC.
+;
+; Each 32-bit word holds its 16-bit sample in the top half and zeros below
+; (see cd_audio.h), shifted out MSB first. That gives 16 data bits followed
+; by 16 zero bits in each slot, which is what 64 fs with 16-bit data means,
+; and it keeps this program to a plain 32-bit shift with no padding loop.
+;
+; The one-BCLK data delay that distinguishes I2S from left-justified audio
+; is why LRCLK changes on the *last* bit of the preceding slot rather than
+; at the slot boundary: see the comments below.
+;
+.program media_i2s
+.side_set 2                             ; side-set bit 0 = BCLK, bit 1 = LRCLK
+
+; ---- right channel: LRCLK high -------------------------------------------
+; Entered by the program wrapping around from the end of the left slot.
+; X holds 30, so this loop emits bits 1..31 and the tail emits bit 32.
+right_loop:
+    out pins, 1             side 0b10   ; BCLK low,  LRCLK high, bit presented
+    jmp x-- right_loop      side 0b11   ; BCLK high, LRCLK high, DAC latches
+    out pins, 1             side 0b00   ; 32nd right bit; LRCLK falls HERE, one
+                                        ; BCLK ahead of the left MSB -- the I2S
+                                        ; one-bit delay.
+    set x, 30               side 0b01   ; BCLK high: the DAC latches that last
+                                        ; right bit with LRCLK already low.
+
+; ---- left channel: LRCLK low ---------------------------------------------
+public entry_point:
+left_loop:
+    out pins, 1             side 0b00   ; BCLK low,  LRCLK low, bit presented
+    jmp x-- left_loop       side 0b01   ; BCLK high, LRCLK low, DAC latches
+    out pins, 1             side 0b10   ; 32nd left bit; LRCLK rises HERE.
+    set x, 30               side 0b11   ; and wraps to right_loop.
+
+% c-sdk {
+#include "hardware/clocks.h"
+
+/*
+ * Configure and load the state machine. The caller enables it once the DMA
+ * has primed the TX FIFO: an empty FIFO stalls `out`, and because BCLK and
+ * LRCLK are side-set they only advance while instructions issue, so a dry
+ * FIFO stops the clocks outright. The PCM5102A would then lose PLL lock and
+ * pop on resync, which is the failure docs/hardware.md warns about.
+ */
+static inline void media_i2s_program_init(PIO pio, uint sm, uint offset,
+                                          uint data_pin, uint clock_pin_base,
+                                          uint clkdiv_int) {
+    pio_sm_config c = media_i2s_program_get_default_config(offset);
+
+    sm_config_set_out_pins(&c, data_pin, 1);
+    sm_config_set_sideset_pins(&c, clock_pin_base);
+
+    /* Shift left so the MSB leaves first; autopull a fresh word every 32
+     * bits so the program never has to issue a `pull`. */
+    sm_config_set_out_shift(&c, false, true, 32);
+    sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_TX);
+
+    /* Integer divider only: frac must be 0. See the header comment. */
+    sm_config_set_clkdiv_int_frac8(&c, clkdiv_int, 0);
+
+    pio_gpio_init(pio, data_pin);
+    pio_gpio_init(pio, clock_pin_base);
+    pio_gpio_init(pio, clock_pin_base + 1);
+    /* DATA, BCLK and LRCLK are contiguous (9, 10, 11), so one call covers
+     * all three. The assert keeps that assumption honest if a pin moves. */
+    pio_sm_set_consecutive_pindirs(pio, sm, data_pin, 3, true);
+
+    pio_sm_init(pio, sm, offset + media_i2s_offset_entry_point, &c);
+
+    /* The left slot is entered with X already counting, so preload it. */
+    pio_sm_exec(pio, sm, pio_encode_set(pio_x, 30));
+}
+%}

@@ -1,14 +1,19 @@
 CC ?= gcc
 CFLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -I../src
+# cd_tone builds its sine table with sin() once at startup; that is the only
+# use of math.h in the pure modules.
+LDLIBS := -lm
 PURE := ../src/cd_ring_math.c ../src/cd_audio.c ../src/cd_msf.c \
-        ../src/cd_cdb.c ../src/cd_toc.c ../src/cd_sense.c ../src/cd_crc32.c ../src/cd_read.c
-TESTS := test_cd_ring_math test_cd_audio test_cd_msf test_cd_cdb test_cd_toc test_cd_sense test_cd_crc32 test_cd_read
+        ../src/cd_cdb.c ../src/cd_toc.c ../src/cd_sense.c ../src/cd_crc32.c ../src/cd_read.c \
+        ../src/cd_tone.c
+TESTS := test_cd_ring_math test_cd_audio test_cd_msf test_cd_cdb test_cd_toc test_cd_sense test_cd_crc32 test_cd_read \
+         test_cd_tone
 
 .PHONY: all run clean
 all: run
 
 $(TESTS): %: %.c $(PURE) test_util.h
-	@$(CC) $(CFLAGS) -o $@ $< $(PURE)
+	@$(CC) $(CFLAGS) -o $@ $< $(PURE) $(LDLIBS)
 
 # PYTESTS are host tools, tested with the interpreter rather than compiled.
 PYTESTS = test_cdcmp.py

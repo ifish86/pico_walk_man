@@ -1484,3 +1484,145 @@ Carried into M4 and beyond:
 - `toc_read.c` is superseded by `disc.c` + `sector_read.c`; delete at M5.
 - The unexplained startup reset from M2.
 - The core module's LED pin is still unknown.
+
+## M4 — I2S output
+
+Acceptance: a 1 kHz sine plays cleanly through the DAC with zero underruns
+over 10 minutes.
+
+Built, host-tested, not yet run on hardware.
+
+### Shape
+
+The core split from section 5, built properly rather than shortcut, because
+M5 needs it:
+
+```
+core 0                     core 1
+------                     ------
+console                    media_i2s_init()  -- PIO, DMA, owns DMA_IRQ_1
+tone/amp requests  ----->  media_i2s_task()  -- fills whichever half is free
+                             |
+                           DMA ch A -> half 0 -+
+                           DMA ch B -> half 1 -+-> PIO TX FIFO -> DATA/BCLK/LRCLK
+```
+
+New files: `src/i2s.pio` (8 instructions), `src/i2s.c`, `src/i2s.h`,
+`src/cd_tone.c`, `src/cd_tone.h`, `src/i2s_test.c`, plus
+`tests/test_cd_tone.c`. Target `i2s_test`.
+
+A half buffer is exactly one CD sector of audio -- `CD_WORDS_PER_SECTOR`,
+588 frames, 13.33 ms -- so M5 fills one with a single `cd_ring_pop_i2s()`
+and no repacking. Both halves live in SRAM: the I2S DMA must never read
+PSRAM, which shares the QMI with flash.
+
+### The PIO program
+
+Two instructions per BCLK: the first drives BCLK low and presents a bit, the
+second drives BCLK high, on which edge the DAC latches it. 32 BCLK per slot,
+two slots per frame, 128 PIO cycles per frame. It assembled to exactly what
+was intended -- 8 instructions, wrap 7 to 0, entry at 4:
+
+```
+0: out pins, 1   side 0b10   right slot, BCLK low
+1: jmp x-- 0     side 0b11   BCLK high, DAC latches     } x = 30, so 31 bits
+2: out pins, 1   side 0b00   32nd right bit; LRCLK FALLS here
+3: set x, 30     side 0b01   BCLK high, latched with LRCLK already low
+4: out pins, 1   side 0b00   left slot (entry point)
+5: jmp x-- 4     side 0b01
+6: out pins, 1   side 0b10   32nd left bit; LRCLK RISES here
+7: set x, 30     side 0b11   wraps to 0
+```
+
+LRCLK changing on the *last* bit of the preceding slot rather than at the
+slot boundary is the one-BCLK data delay that distinguishes I2S from
+left-justified audio. Traced through: LRCLK falls during the BCLK period
+carrying the right channel's last bit, and the left MSB is latched on the
+next rising edge. One BCLK of delay, which is correct.
+
+Each 32-bit word carries its 16-bit sample in the top half with zeros below,
+shifted out MSB first, which is what 64 fs with 16-bit data means and what
+`cd_audio_sector_to_i2s()` has produced since M0. No padding loop needed.
+
+### Clock arithmetic, checked rather than assumed
+
+| divider | PIO clock | BCLK | fs | error |
+|---|---|---|---|---|
+| 26 | 5.862 MHz | 2.931 MHz | 45793.3 | +38396 ppm |
+| **27** | **5.644 MHz** | **2.822 MHz** | **44097.222** | **-63 ppm** |
+| 28 | 5.443 MHz | 2.721 MHz | 42522.3 | -35775 ppm |
+
+27 is the only usable integer divider near 44.1 kHz, as section 7 said. The
+-63 ppm is 0.28 s of drift over a 74-minute disc and a 1 kHz tone playing at
+999.94 Hz -- both inaudible. The integer part matters more than the ppm: the
+PCM5102A has no MCLK and recovers its clock from BCLK with its own PLL, so
+fractional-divider jitter would land straight on the DAC. A `_Static_assert`
+fails the build if a future clock change moves fs outside 0.25% of 44.1 kHz.
+
+### Why the DMA channels chain to each other
+
+BCLK and LRCLK are side-set, so they only advance while instructions issue.
+An empty TX FIFO stalls `out` and **stops both clocks**, which drops the DAC
+PLL's lock and pops on resync -- the failure `docs/hardware.md` warns about.
+Two chained channels are never left unarmed, so the FIFO cannot run dry.
+
+The cost is that a missed refill replays 13.3 ms of stale audio instead of
+going silent. That is the better failure, and it is counted rather than
+hidden. Two counters, deliberately separate:
+
+- **`starved`** -- the source had nothing, so the driver wrote silence. In
+  M4 this can only be nonzero if `silence` was asked for; in M5 it means the
+  ring was empty.
+- **`late`** -- a half was still unfilled when the DMA reached it, so the
+  DMA repeated it. This is the plumbing failing, not the source.
+
+Both must read 0 for the milestone. Note what that actually tests: a tone
+generator never runs out of audio, so this is a test of whether core 1 can
+reliably refill a half within 13.3 ms, not of the source.
+
+### A DC offset the tests caught
+
+`cd_tone` interpolates a 2048-entry sine table with a Q16 weight. The first
+version computed the interpolation as `((b - a) * frac) >> 16`, and an
+arithmetic right shift **floors** rather than truncating toward zero. A
+floor is not symmetric about zero, so every interpolated sample came out
+biased downward by up to half an LSB -- a DC offset rather than noise, which
+is a thump when a tone starts and a wasted bit of headroom while it plays.
+
+`test_no_dc()` exists because that class of bug is inaudible in a unit test
+and obvious in a speaker. Summing a whole number of periods at full scale
+caught it immediately. Adding `+ 32768` before the shift rounds to nearest:
+
+| | worst error | SNR | DC over 200 cycles |
+|---|---|---|---|
+| floor | 1 LSB | 91.3 dB | failed the test |
+| round to nearest | 1 LSB | **95.6 dB** | **-100 of 32767 peak** |
+
+Better distortion as a side effect of fixing the offset. -100 over 8820
+samples is -0.011 LSB of average DC, which is nothing.
+
+2398 new checks in `tests/test_cd_tone.c`; the suite is now 164,422 and all
+of it passes. `-lm` was added to the test link line: the sine table is built
+once at startup with `sin()`, and that is the only floating point anywhere
+near the audio path. `M_PI` is a POSIX extension rather than C11, so the
+constant is spelled out locally instead of loosening `-std=c11`.
+
+### What hardware has to settle
+
+Nothing here is verified yet. In particular the one-BCLK delay, the channel
+order and the 64 fs framing are all things that produce *sound* when wrong,
+just the wrong sound, so they need ears and ideally a scope.
+
+| Check | Expected |
+|---|---|
+| `run 600` | `starved 0`, `late 0` |
+| audible | a steady 1 kHz tone, both channels, no clicks or warble |
+| `fs` twice | about 44097.2 Hz |
+| `silence` | tone stops, BCLK and LRCLK keep running, no pop on `on` |
+| `tone 100` / `tone 10000` | pitch follows, no click at the change |
+
+**Check the DAC module's SCK pin is tied to GND before anything else.** It
+is the MCLK input, not a serial clock. Floating, the module typically
+outputs nothing or something unstable while looking correctly wired, which
+is indistinguishable from a firmware fault. Some modules ground it with a
+solder bridge already -- check continuity first (`docs/hardware.md`).
