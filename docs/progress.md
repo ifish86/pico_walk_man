@@ -403,7 +403,7 @@ Worth a deliberate test when M8 comes round, or opportunistically before then.
 
 ## M2 -- Disc and TOC
 
-Status: **built, not yet verified on hardware.** Flash instructions below.
+Status: **insertion path verified on hardware. Removal/reinsertion still untested.**
 
 Acceptance (section 8): inserting an audio CD prints the track count and each
 track's start LBA and length in mm:ss; removing and reinserting the disc is
@@ -574,3 +574,93 @@ the last length from -- report the raw byte count in that case.
 - Unplug/replug still not exercised (carried from M1).
 - `SET CD SPEED` is built in `cd_cdb.c` but not yet issued; that is M3, where
   the target is 2x, not 4x.
+
+### Confirmed run: insertion and TOC
+
+```
+=== M2: disc and TOC ===
+sys clock : 152400 kHz
+PSRAM     : initialised
+usb mux   : GPIO39 -> 1 (host / USB-A)
+usb host  : started, polling every 500 ms
+
+usb: drive responding at address 1
+disc: spinning up...            (x6, ~12 s)
+disc: sense 06/28/00  UNIT ATTENTION -> medium changed
+disc: medium changed
+disc: present and ready
+
+--- disc: 11 tracks ---
+  track  1  audio  start LBA       0  length   18837 sectors  04:11
+  track  2  audio  start LBA   18837  length   20430 sectors  04:32
+  track  3  audio  start LBA   39267  length   25387 sectors  05:38
+  track  4  audio  start LBA   64654  length   16720 sectors  03:42
+  track  5  audio  start LBA   81374  length   19884 sectors  04:25
+  track  6  audio  start LBA  101258  length   17007 sectors  03:46
+  track  7  audio  start LBA  118265  length   19223 sectors  04:16
+  track  8  audio  start LBA  137488  length   17991 sectors  03:59
+  track  9  audio  start LBA  155479  length   17722 sectors  03:56
+  track 10  audio  start LBA  173201  length   20417 sectors  04:32
+  track 11  audio  start LBA  193618  length   21817 sectors  04:50
+  lead-out  start LBA  215435  (disc runs 47:52)
+  11 audio tracks, 47:52 of audio
+```
+
+**The TOC is provably correct.** Every track's start plus its derived length
+equals the next track's start, and track 11 ends exactly on the lead-out:
+193618 + 21817 = 215435. The chain closes with no slack at any of the eleven
+boundaries, which is a complete check on `cd_toc.c`'s length derivation --
+a single off-by-one anywhere would break the chain at that point and every
+point after it. 215435 / 75 = 2872.47 s = 47:52, matching the printed total.
+
+Spin-up took about 12 s (six rate-limited log lines at 2 s apart), then the
+drive reported the medium-change unit attention, and the fast path re-issued
+TUR immediately rather than waiting out a poll interval, so "medium changed"
+is followed directly by "present and ready".
+
+#### Finding: `tuh_mount_cb()` never fired at all
+
+`usb: device attached at address 1` is **absent** from a run that otherwise
+succeeded completely. This is the contention outcome predicted above,
+confirmed: our poll won bulk-endpoint claims, TinyUSB's TUR/REQUEST SENSE
+chain hit a failed `TU_ASSERT` and stopped, and `usbh_driver_set_config_complete()`
+was therefore never reached. So:
+
+- `tuh_mount_cb()` does not fire,
+- `tuh_umount_cb()` will not fire either, and
+- **`tuh_msc_mounted()` is permanently false**, even though the drive is
+  working and answering every command we send it.
+
+Nothing in M2 depends on any of those, by design. But it means two things for
+later milestones:
+
+1. The `EV_DETACH` handler in `toc_read.c` is **dead code on this drive** --
+   unplug detection cannot work through `tuh_umount_cb()`. Physical removal
+   will instead show up as commands failing to issue or timing out. M8's
+   unplug/replug requirement therefore needs its own mechanism, not the
+   callback. This supersedes the note carried from M1 about the removal path
+   being "written but never triggered": it is not merely untriggered, it is
+   unreachable as things stand.
+2. It strengthens the case for option (b) in "Carried forward" below -- our
+   own BOT class driver -- because then mount/unmount would be ours to signal
+   and would actually be trustworthy.
+
+#### Finding: the board reset once before the drive appeared
+
+The banner printed twice, with nothing between the two copies, and the drive
+was only detected after the second. Something reset the RP2350.
+
+The suspicious explanation is the one the bodge already warned about in
+`docs/hardware.md`: the USB-C 5 V now feeds USB-A VBUS directly with no
+series element, so the drive's >1 A inrush lands on the same rail as the
+RP2350, and "a weaker [supply] will brown out the RP2350 during spin-up
+rather than merely failing to start the drive". A reset at the moment the
+drive takes power fits that exactly.
+
+It is not proven, though -- a manual reset, or the post-flash reset, would
+look identical in the log. Worth settling before M3, because M3 streams
+continuously and a mid-stream brownout is much harder to diagnose than one
+at startup. To distinguish: power the drive and let it settle *first*, then
+reset the board by hand and watch for a single banner. If the double banner
+only ever appears when the drive powers up alongside the board, it is the
+inrush. Adding bulk capacitance near the USB-A connector is the fix.
