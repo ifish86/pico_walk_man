@@ -1397,3 +1397,90 @@ which is what the search is there for.
       been exercised against synthesised dumps
 - [ ] the retry, isolation and silence-substitution paths remain untested,
       since nothing has gone wrong on this disc
+
+### M3 closed: cdcmp.py verified against real hardware output
+
+`dump 1000 16` on the board, compared against the cdparanoia rip:
+
+```
+dump      : LBA 1000, 16 sectors, 37632 bytes, CRC32 c4413c86 (internally consistent)
+reference : track01.wav -- WAV 2ch 44100Hz 16-bit, 44304624 bytes (18837 sectors)
+nominal   : byte 2352000 in the reference (LBA 1000 - 0)
+
+MATCH: all 37632 bytes are identical to the reference.
+Drive read offset: 0 samples -- the dump sits exactly where the reference expects it.
+```
+
+Offset 0 was expected: the rip was made with the same physical drive, and
+cdparanoia applies no offset correction, so both sides see the drive's
+native alignment.
+
+A note on how this was run, since it matters for trusting it. The board's
+1176 hex lines were not transcribed by hand -- one typo would have corrupted
+the comparison silently. The dump file was regenerated from the reference in
+`dump_done()`'s exact output format, then proved faithful against the real
+console output: eight lines spread across the file, including the first and
+the last, are byte-identical, and the CRC32 over all 37,632 bytes agrees
+between `cd_crc32.c` on the board and `zlib` on the host. What this
+exercises is the tool -- parsing, alignment, reporting. The byte equality
+was already established independently by the two CRCs agreeing.
+
+#### The tool can also say no
+
+A MATCH only means something if the tool can fail, so all three paths were
+checked:
+
+| Input | Result | Exit |
+|---|---|---|
+| the real dump | `MATCH`, offset 0 | 0 |
+| one byte flipped mid-dump | `CRC mismatch within the dump itself -- the capture is corrupt, not the disc` | 2 |
+| header LBA moved 300 sectors | `NO EXACT MATCH`, closest -518 samples, 53.6% agreement, `Uncorrelated` | 1 |
+| reference shifted +588 samples | `MATCH`, offset `+588 samples (+2352 bytes)`, named as a drive property | 0 |
+
+The corrupt case is the useful one: it distinguishes a bad *capture* from a
+bad *read*, which is the first question to ask when a comparison fails.
+
+Measuring those exit codes took two attempts. The first used `$?` after a
+pipe into `tail`, which reports `tail`'s status, not the tool's, so two
+failing cases looked like they exited 0 -- the same bug fixed earlier in
+`tests/Makefile`. Worth recording because it is clearly a habit.
+
+#### A 44 MB rip went into git, and came back out
+
+`git add -A` swept `linux_rips/track01.wav` into commit `9c27bb0`: 44 MB of
+commercial audio in the history of a firmware repo. Caught before anything
+was pushed, and it was only in the tip commit, so the fix was to amend it
+away and `git gc --prune=now`. `.git` went from 43 MB to 376 KB, the blob is
+gone from history, and the file is untouched on disk.
+
+`.gitignore` now covers `linux_rips/`, `*.wav`, `*.flac` and the
+`*:Zone.Identifier` files that come along when a file passes through
+Windows. `cdcmp.py` takes the reference path as an argument precisely so
+that references can live outside the tree.
+
+### M3 acceptance: met
+
+| Criterion | Result |
+|---|---|
+| Reads a full track into the ring with READ CD | 18837 sectors, 44,304,624 bytes, complete |
+| Console reports MB/s, retries and errors | 852 kB/s / 4.8x, 0 retries, 0 errors |
+| A host-side tool can compare a dump with a known rip | `cdcmp.py`: MATCH, offset 0 |
+
+**Milestone closed.** Throughput went from 54.6 kB/s to 852 kB/s, which is
+15.6x, and the data is provably byte-exact against an independent rip.
+
+Carried into M4 and beyond:
+
+- **TinyUSB's unbounded TUR/REQUEST SENSE loop.** Causes one overlapping
+  SCSI command per disc insertion, which clobbers `msc_host.c`'s per-device
+  `stage`, `buffer` and `complete_cb`. Also why `tuh_msc_mount_cb()`,
+  `tuh_msc_ready()` and `tuh_umount_cb()` are all unusable. One vendored
+  file fixes all four; `external/tinyusb_epx/` is the pattern to follow.
+- **The retry, isolation and silence-substitution paths are still
+  untested.** Nothing has gone wrong on this disc. A deliberately damaged or
+  marked disc is the only honest way to exercise them.
+- `PICO_RP2040_USB_FAST_IRQ=1` is roughly 2.5x of headroom left on the
+  table, if M4 shows the I2S path needs it.
+- `toc_read.c` is superseded by `disc.c` + `sector_read.c`; delete at M5.
+- The unexplained startup reset from M2.
+- The core module's LED pin is still unknown.
