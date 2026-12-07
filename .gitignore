@@ -2,10 +2,11 @@
 build/
 cmake-build-*/
 
-# Host test binaries
-rp2350_media_dev/tests/test_cd_ring_math
-rp2350_media_dev/tests/test_cd_audio
-rp2350_media_dev/tests/test_cd_msf
+# Host test binaries. Pattern rather than a list, so adding a pure module's
+# test does not mean remembering to come back here.
+rp2350_media_dev/tests/test_*
+!rp2350_media_dev/tests/test_*.c
+!rp2350_media_dev/tests/test_*.h
 
 # Editor / OS noise
 .vscode/

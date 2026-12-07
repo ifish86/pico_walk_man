@@ -398,3 +398,179 @@ the VBUS bodge.
 Not exercised by M1, and therefore still open for M8: unplug/replug detection.
 The `device N removed` path is written but was never triggered in this run.
 Worth a deliberate test when M8 comes round, or opportunistically before then.
+
+---
+
+## M2 -- Disc and TOC
+
+Status: **built, not yet verified on hardware.** Flash instructions below.
+
+Acceptance (section 8): inserting an audio CD prints the track count and each
+track's start LBA and length in mm:ss; removing and reinserting the disc is
+detected.
+
+### The finding that shaped the design: TinyUSB never finishes enumerating an empty drive
+
+Section 6 guessed that TinyUSB's MSC mount "may need to tolerate" an audio CD
+or no disc. The reality is worse. Reading `msc_host.c`:
+
+```c
+static bool config_test_unit_ready_complete(...) {
+  if (csw->status == 0) {
+    tuh_msc_read_capacity(..., config_read_capacity_complete, 0);
+  } else {
+    // Note: During enumeration, some device fails Test Unit Ready and require a few retries
+    // with Request Sense to start working !!
+    // TODO limit number of retries
+    TU_ASSERT(tuh_msc_request_sense(..., config_request_sense_complete, 0));
+  }
+  return true;
+}
+static bool config_request_sense_complete(...) {
+  TU_ASSERT(csw->status == 0);
+  TU_ASSERT(tuh_msc_test_unit_ready(..., config_test_unit_ready_complete, 0));
+  return true;
+}
+```
+
+TUR -> REQUEST SENSE -> TUR -> REQUEST SENSE, unbounded. With no disc loaded,
+TUR never starts passing and REQUEST SENSE always succeeds (it has sense data
+to report), so neither `TU_ASSERT` ever trips and the loop never ends.
+`usbh_driver_set_config_complete()` is never reached, so **neither
+`tuh_msc_mount_cb()` nor `tuh_mount_cb()` ever fires.** TinyUSB's own comment
+concedes the gap: "TODO limit number of retries".
+
+The retries are not a bug in themselves -- they are what lets a slow drive
+spin up. The bug is that there is no ceiling.
+
+Consequence: any design that starts work from an attach or mount callback
+prints *nothing at all* when the drive is plugged in empty. That is precisely
+the "removing and reinserting" half of M2's acceptance criteria, and precisely
+the "empty drive without a reset or a hang" requirement of M8.
+
+### How M2 works around it
+
+`tuh_msc_scsi_command()` requires only `p_msc->configured`, which
+`msc_host.c:406` sets when it opens the bulk endpoints -- well before the
+INQUIRY/TUR chain starts. **The drive is commandable long before it is
+"mounted".** So M2 discovers the drive by trying it: a 500 ms timer walks
+addresses 1..`CFG_TUH_DEVICE_MAX` issuing TEST UNIT READY and keeps whichever
+address accepts a command. Order-independent, and it works empty or loaded.
+
+The one interaction to understand: while TinyUSB's retry loop is running, it
+and our poll contend for the same bulk endpoint. This is safe but not free.
+`usbh_edpt_claim()` is atomic, so the loser simply gets `false` back from
+`tuh_msc_scsi_command()` and retries on the next tick; two commands can never
+share `msc_host.c`'s single CBW buffer. If *we* win a claim, TinyUSB's next
+`TU_ASSERT` fails and its chain stops -- which breaks the infinite loop rather
+than causing a problem. A failed issue is therefore expected and silent.
+
+This is why `poll_tick()` ignores the return of `issue_tur()` for a known
+drive: a failure there is contention, not an error.
+
+### Design notes
+
+- **READ TOC is a two-step read.** The 4-byte header carries the length of the
+  whole response, so M2 asks for the header, then re-reads the declared
+  length (clamped to `CD_TOC_MAX_BYTES` = 804). Guessing a size and asking for
+  more than the drive wants to send makes some drives stall the data phase
+  instead of short-transferring it.
+- **LBA form, not MSF.** The CDB's MSF bit is clear, so track starts arrive as
+  32-bit big-endian LBAs and need no `CD_MSF_LBA_OFFSET` correction.
+- **Track lengths are derived, not reported.** READ TOC gives start addresses
+  only; each length is the next descriptor's start minus this one's, with the
+  lead-out standing in for the last track. That is `cd_toc.c`'s job.
+- **Data tracks are identified by bit 2 of the control nibble**, as section 6
+  requires, and counted separately so a mixed-mode disc announces itself.
+- **Sense decoding is pure and tested.** `cd_sense.c` turns a
+  (key, ASC, ASCQ) triple into one of: ready, no disc, tray open, becoming
+  ready, needs START STOP UNIT, medium changed, unrecoverable read error,
+  illegal request. The firmware state machine never carries SCSI codes.
+- **Media change is driven by UNIT ATTENTION, not by polling the TOC.** A disc
+  swap makes the drive answer CHECK CONDITION once with 0x06/0x28/0x00; that
+  classifies as `CD_MEDIA_CHANGED`, which invalidates the cached TOC and
+  immediately re-issues TUR rather than waiting out a poll interval.
+- **Spin-up is rate-limited.** "Becoming ready" (0x02/0x04/0x01) is normal for
+  several seconds after insertion, so it logs at most every 2 s instead of
+  twice a second.
+- **Every command has a 5 s timeout.** If one never completes, `in_flight` is
+  cleared and the poll timer starts over, rather than wedging for ever.
+- One command in flight at a time. Completion callbacks only enqueue, as in
+  M1, because a callback can run reentrantly inside a stack-pumping call.
+
+### New pure modules, all host-tested
+
+| Module | What it does | Checks |
+|---|---|---|
+| `cd_cdb.c` | CDB builders: READ TOC, READ CD, SET CD SPEED, TEST UNIT READY, REQUEST SENSE, START STOP UNIT; big-endian helpers | 76 |
+| `cd_toc.c` | READ TOC format-0 LBA-form parser, length derivation, audio/data classification | 76 |
+| `cd_sense.c` | sense triple -> media status | 59 |
+
+Full suite: `cd_ring_math` 3070, `cd_audio` 3548, `cd_msf` 154381, `cd_cdb` 76,
+`cd_toc` 76, `cd_sense` 59 -- all passing via `tests/run_tests.sh`.
+
+One bug caught by these tests, in my own code: `cd_toc_parse` documented that
+"a failed parse leaves a well-defined empty TOC", but a lead-out-only disc
+returned `CD_TOC_ERR_NO_TRACKS` with `has_leadout` still set. Fixed in the
+parser (split into `toc_parse_inner`, re-zero on any error), not in the test.
+
+### What to do on the board
+
+```bash
+cd rp2350_media_dev && cmake --build build -j8
+```
+
+Flash `build/toc_read.uf2`, console on UART0 via the debug probe at 115200.
+
+1. **Power the drive before plugging it in** -- the VBUS bodge is what makes
+   spin-up possible at all. With a disc already loaded, expect:
+
+   ```
+   === M2: disc and TOC ===
+   sys clock : 152400 kHz
+   PSRAM     : initialised
+   usb mux   : GPIO39 -> 1 (host / USB-A)
+   usb host  : started, polling every 500 ms
+   usb: drive responding at address 1
+   disc: present and ready
+
+   --- disc: N tracks ---
+     track  1  audio  start LBA       0  length   15375 sectors  03:25
+     ...
+     lead-out  start LBA  215435  (disc runs 47:52)
+     N audio tracks, 47:49 of audio
+   ```
+
+   The `usb: device attached` line may appear before or after
+   `usb: drive responding` -- M2 does not care which, by design.
+
+2. **Eject the disc.** Expect `disc: sense 02/3a/00  NOT READY -> no disc`
+   then `disc: removed (no disc)` and `disc: cached TOC discarded`.
+
+3. **Reinsert it.** Expect `disc: spinning up...` for a few seconds, then
+   possibly a `06/28/00 ... medium changed`, then `disc: present and ready`
+   and a fresh TOC. **This is the acceptance criterion** -- the TOC must be
+   re-read, not served from cache.
+
+4. **Also worth trying, since it is the case that motivated the workaround:**
+   plug the drive in *empty*. M2 should report `no disc` and stay responsive.
+   Under the old callback-driven design it would have printed nothing.
+
+If the track count is right but every length reads 00:00, the lead-out
+descriptor is missing from the response and `cd_toc.c` had nothing to derive
+the last length from -- report the raw byte count in that case.
+
+### Carried forward
+
+- TinyUSB's unbounded TUR/REQUEST SENSE retry loop is still there; M2 only
+  avoids depending on it. **For M8 this needs a real fix**, because the loop
+  burns bus bandwidth continuously while a drive sits empty, which will
+  compete with READ CD once streaming starts. Two options, in order of
+  preference: (a) bound the retries in a small patch to `msc_host.c` and call
+  `usbh_driver_set_config_complete()` anyway; (b) drop `CFG_TUH_MSC` and
+  register our own minimal BOT class driver via `usbh_app_driver_get_cb()`,
+  which section 6 already allows ("or be replaced with a custom sequence").
+  (b) is the better end state and is roughly 250 lines.
+- Unplug/replug still not exercised (carried from M1).
+- `SET CD SPEED` is built in `cd_cdb.c` but not yet issued; that is M3, where
+  the target is 2x, not 4x.

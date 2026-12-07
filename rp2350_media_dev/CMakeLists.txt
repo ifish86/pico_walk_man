@@ -24,6 +24,9 @@ set(CD_PURE_SOURCES
     src/cd_ring_math.c
     src/cd_audio.c
     src/cd_msf.c
+    src/cd_cdb.c
+    src/cd_toc.c
+    src/cd_sense.c
 )
 
 # ---- M0: PSRAM fill / verify / throughput -------------------------------
@@ -66,10 +69,33 @@ target_link_libraries(usb_enum
 target_compile_options(usb_enum PRIVATE -Wall -Wextra)
 pico_add_extra_outputs(usb_enum)
 
+# ---- M2: disc detection and table of contents ---------------------------
+add_executable(toc_read
+    src/toc_read.c
+    src/board_init.c
+    src/cd_cdb.c    # pure: CDB builders
+    src/cd_toc.c    # pure: READ TOC response parser
+    src/cd_sense.c  # pure: sense data -> media status
+    src/cd_msf.c    # pure: sector counts -> mm:ss
+)
+
+# src/ also holds tusb_config.h, which TinyUSB includes by name.
+target_include_directories(toc_read PRIVATE src)
+
+target_link_libraries(toc_read
+    pico_stdlib
+    tinyusb_host
+    hardware_psram
+    hardware_clocks
+)
+
+target_compile_options(toc_read PRIVATE -Wall -Wextra)
+pico_add_extra_outputs(toc_read)
+
 # ---- stdio: UART0 to the debug probe for every target -------------------
 # No USB serial anywhere: the native USB port is the host port
 # (docs/project_proposal.md section 9).
-foreach(TGT psram_test usb_enum)
+foreach(TGT psram_test usb_enum toc_read)
     pico_enable_stdio_uart(${TGT} 1)
     pico_enable_stdio_usb(${TGT} 0)
 endforeach()
