@@ -3137,3 +3137,85 @@ Transport commands keep using `disc_toc()`. Starting or skipping needs a disc
 that is actually in the drive, and `transport_skip()` already refuses on
 `!disc_has_toc()`, which is the correct answer while playing out a disc that
 has gone.
+
+## M8 hardware: the EPX wedge path, by the other road
+
+Second attempt, timed to land in a read burst. The last status line before the
+eject reads `drive read`, which is the case the first test missed.
+
+```
+playing: track 2 00:37/04:32  ring 71%  drive read  underruns 0/0/0
+disc: application command timed out after 5000 ms; abandoning it
+play: chunk of 16 at LBA 24117 failed (CSW 255); isolating
+playing: track 2 00:39/04:32  ring 67%  drive BLOCKED  underruns 0/0/0
+play: no command accepted for 2000 ms after 76220 refusals;
+      epx held by ep 81, wanted by ep 02
+play: usb stack not accepting commands; playing out the 2213 sectors
+      already buffered (29 s)
+... 29 s of music, ring 67% -> 2%, underruns 0/0/0 throughout ...
+play: buffer played out
+play: stopped (usb stack not accepting commands)
+
+--- playback report (usb stack not accepting commands) ---
+  played        01:10 of audio (5280 sectors)
+  ring          pushed 5280, drops 0, underruns 0
+  i2s           3148740 frames out (71.404 s), starved 0, late 0
+  drive         331 commands for 5280 sectors (15.9 per command)
+                1 retries, 0 short, 0 silenced (worst run 0), 76220 submits refused
+  epx           76281 conflicts, 0 stale avail
+  no underruns.
+```
+
+This is the exact sequence that produced 2,345 underruns and a hang that had
+to be ended by hand. It now ends in 7 seconds of detection and 29 seconds of
+music, with **zero underruns** -- the ring never starved, because the producer
+was stopped rather than left spinning against a dead bus.
+
+### 76,220 refusals is the number that justifies the design
+
+38,110 per second. A count-based bound of three strikes, which is what "retry
+a couple of times and then move on" would mean literally, would have been
+exhausted in **79 microseconds** -- long before the 5-second SCSI timeout had
+even reported the failed command, and while the ordinary transient contention
+the code legitimately expects was still in progress. It would have substituted
+silence for sectors that were about to read perfectly.
+
+The time bound is the only kind of bound that means anything on a path that
+can be retried 38,000 times a second.
+
+### `0 silenced (worst run 0)` is also the right answer
+
+Submit failures deliberately do not advance `sector_attempts`. That was defect
+C in the original diagnosis -- the reason the spin never terminated -- but it
+is correct behaviour in itself: a command that was never sent tells you
+nothing about the sector. Not one sector was falsely written off as unreadable
+during 76,220 failures, and the span ended for the true reason instead.
+
+### Why no `disc: removed` appeared this time
+
+Once EPX is wedged, nothing reaches the bus -- including the TEST UNIT READY
+that would have reported the open tray. The arithmetic confirms it: 76,281
+conflicts less 76,220 refused submits less the 1 at startup leaves 60, and the
+play-out ran about 30 s at `POLL_INTERVAL_MS` 500 ms. Those 60 are disc.c's
+own polls, resumed when the producer gave up, and refused every one.
+
+So the two roads out of a mid-read eject are genuinely different mechanisms,
+not two views of one:
+
+| Eject lands in | Detected by | Reported as |
+|---|---|---|
+| an idle gap (~83% of the time) | the TUR poll finding the tray open | `disc removed` |
+| a read burst (~17%) | the submit watchdog, bus wedged | `usb stack not accepting commands` |
+
+The first test exercised only the top row, which is why the second was worth
+timing deliberately. Both now end at the same place: the buffer is played out
+and the stop is named.
+
+### What this leaves
+
+`hcd_edpt_abort_xfer()` is still a stub, and the wedge is still a wedge --
+the fix makes it survivable, not absent. Whether it needs writing comes down
+to one question that has not been asked yet: **does a replug clear it?**
+`hcd_device_close()` zeroes `*ep->buffer_control`, calls
+`hw_endpoint_reset_transfer()` and hands EPX back, so it should. If it does,
+the stub is a robustness improvement rather than an M8 requirement.
