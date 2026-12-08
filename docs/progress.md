@@ -448,6 +448,24 @@ prints *nothing at all* when the drive is plugged in empty. That is precisely
 the "removing and reinserting" half of M2's acceptance criteria, and precisely
 the "empty drive without a reset or a hang" requirement of M8.
 
+**What it does not cost, corrected at M8's start.** `disc.c` carried a comment
+claiming that because the mount chain never completes, `tuh_umount_cb()` could
+not fire either, so unplug detection "cannot be built on it". That was wrong,
+and it was repeated in planning M8 as a reason to vendor `msc_host.c`.
+
+`usbh.c`'s `process_removing_device()` invokes `tuh_umount_cb()` for every
+device whose `connected` flag is set, and `connected` is set in
+`enum_request_set_addr()` -- at SET ADDRESS, the first step of enumeration,
+long before `tuh_configuration_set()` and therefore long before there is an
+INQUIRY/TUR chain to get stuck in. Mount completion is not part of the
+condition.
+
+`disc.c` already implements `tuh_umount_cb()` and clears `drive_daddr` from
+it, so unplug has been wired correctly the whole time -- on the strength of
+code that contradicted its own header comment. What the stuck chain actually
+costs is `tuh_msc_mount_cb()`, `tuh_mount_cb()` and `tuh_msc_ready()`, none of
+which this project uses.
+
 ### How M2 works around it
 
 `tuh_msc_scsi_command()` requires only `p_msc->configured`, which

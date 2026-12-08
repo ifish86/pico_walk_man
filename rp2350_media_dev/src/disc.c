@@ -30,9 +30,35 @@
  * endpoint claims, TinyUSB's chain hit a failed TU_ASSERT and stopped, and
  * tuh_msc_mounted() stayed false for the whole session. Contention is safe --
  * usbh_edpt_claim() is atomic, so the loser just gets `false` back and two
- * commands can never share msc_host.c's single CBW buffer -- but it does mean
- * tuh_umount_cb() will not fire either, so unplug detection cannot be built
- * on it. See docs/progress.md.
+ * commands can never share msc_host.c's single CBW buffer.
+ *
+ * ---------------------------------------------------------------------------
+ * Unplug, however, IS reported, and this file relies on it
+ * ---------------------------------------------------------------------------
+ *
+ * An earlier version of this comment claimed that because the mount chain
+ * never completes, tuh_umount_cb() cannot fire either. That is wrong, and the
+ * mistake is worth recording so nobody builds a workaround for it.
+ *
+ * usbh.c's process_removing_device() invokes tuh_umount_cb() for every device
+ * whose `connected` flag is set:
+ *
+ *   if (dev->rhport == rhport && dev->connected && ...) {
+ *     if (tuh_umount_cb) tuh_umount_cb(daddr);
+ *
+ * and `connected` is set in enum_request_set_addr():
+ *
+ *   new_dev->connected = 1;        // usbh.c, at SET ADDRESS
+ *
+ * SET ADDRESS is the first step of enumeration. It happens long before
+ * tuh_configuration_set(), and therefore long before msc_host.c's INQUIRY/TUR
+ * chain exists to get stuck in. Mount completion is simply not part of the
+ * condition.
+ *
+ * So tuh_umount_cb() below is load-bearing: it is what clears drive_daddr,
+ * and it fires for an empty drive exactly as it does for a loaded one. What
+ * the stuck mount chain costs is tuh_msc_mount_cb(), tuh_mount_cb() and
+ * tuh_msc_ready() -- none of which this file uses. See docs/progress.md.
  */
 
 #include <stdio.h>
