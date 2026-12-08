@@ -2748,3 +2748,56 @@ being absent rather than present:
 
 The last two are unplug tests, so they belong with M8's drive-unplug work
 rather than being done twice.
+
+## M8 -- robustness
+
+Acceptance: *"Survives disc eject, drive unplug and replug, an unreadable
+sector, and an empty drive without a reset or a hang."*
+
+### Decided before starting: `msc_host.c` stays unvendored
+
+The plan carried into M8 was to vendor `msc_host.c` and bound its unbounded
+`TUR -> REQUEST SENSE` loop. Checking what that actually unblocks found that
+it unblocks nothing -- the `tuh_umount_cb()` claim it rested on was wrong (see
+above) -- so the decision is to leave it alone.
+
+The rule, now written into `external/tinyusb_epx/README.md` next to the one
+file this project does vendor:
+
+> **Vendor when there is no way to route around the problem from your own
+> code. Work around when there is.**
+
+The host port had to be vendored: a 64 kB/s ceiling set by endpoint
+allocation is below anything the application can reach, and without the patch
+the ring can only drain. `msc_host.c` does not, because
+`tuh_msc_scsi_command()` needs only `p_msc->configured` and the drive can be
+discovered by trying it -- thirty lines in `disc.c` against two hundred lines
+of vendored file, a third hash to keep current, and a re-apply on every SDK
+bump. The purchase would be one `epx 1 conflicts` counter reading 0 instead
+of 1.
+
+If that retry loop ever produces a real failure rather than a counter, this
+is the decision to revisit.
+
+### So M8 starts by measuring, not building
+
+The M2 polling design was built to be order-independent and to work with no
+disc, which means three of M8's four requirements may already be met by code
+that has been running since M2 and has simply never been tested for it:
+
+| Requirement | Expected to already work, because | Tested? |
+|---|---|---|
+| empty drive, no hang | the poll never waits for a mount callback | no |
+| disc eject | UNIT ATTENTION 0x06/0x28/0x00 -> `CD_MEDIA_CHANGED`, TOC invalidated | no |
+| drive unplug and replug | `tuh_umount_cb()` clears `drive_daddr`; `play.c` calls `transport_stop("drive gone")` | no |
+| an unreadable sector | **nothing** -- this path has never run | no |
+
+The first three are a code reading, not a measurement, and a code reading is
+exactly what was wrong about `tuh_umount_cb()`. Finding out how much of M8 is
+already done is the first job.
+
+The fourth is different in kind. M3's retry, sector-isolation and
+silence-substitution paths have reported `0 retries, 0 short, 0 silenced`
+across roughly 60,000 sectors of real playback. That is good news about the
+drive and no news at all about that code. A deliberately marked disc is the
+only honest way to exercise it.

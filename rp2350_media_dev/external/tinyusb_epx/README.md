@@ -123,3 +123,53 @@ files again, re-apply the nine changes above, and refresh
 
 Build against the stock port instead with `-DMEDIA_TINYUSB_EPX_BULK=OFF`,
 which is how to get a baseline throughput number for comparison.
+
+## What is deliberately NOT vendored, and the rule
+
+`msc_host.c` has a known defect of its own: its enumeration chain is
+
+```
+config_test_unit_ready_complete()  -- TUR failed, so ->
+  tuh_msc_request_sense(..., config_request_sense_complete)
+config_request_sense_complete()    -- sense read OK, so ->
+  tuh_msc_test_unit_ready(..., config_test_unit_ready_complete)
+```
+
+with TinyUSB's own comment conceding `TODO limit number of retries`. With no
+disc loaded, TUR never starts passing and REQUEST SENSE always succeeds, so
+neither `TU_ASSERT` trips and the loop never ends. `tuh_msc_mount_cb()` and
+`tuh_mount_cb()` therefore never fire for an empty drive.
+
+It is **not** vendored, and that is a decision rather than an omission.
+
+The rule the two cases illustrate:
+
+> **Vendor when there is no way to route around the problem from your own
+> code. Work around when there is.**
+
+| | Routable from our own code? | Outcome |
+|---|---|---|
+| 64 kB/s bulk ceiling | **no** — the limit is in endpoint allocation, below anything the application can reach. No chunk size, no retry policy, no amount of cleverness gets past one 64-byte packet per frame | vendored |
+| unbounded TUR retry loop | **yes** — `tuh_msc_scsi_command()` needs only `p_msc->configured`, which is set when the endpoints open, well before the chain that hangs. So the drive can be discovered by *trying* it | worked around in `disc.c`, ~30 lines |
+
+The first had no alternative: without it the PSRAM ring can only ever drain
+and there is no CD player. The second has a cheaper alternative that is
+already proven on hardware across every milestone since M2.
+
+What vendoring `msc_host.c` would actually buy, measured rather than guessed:
+
+- a bounded retry loop, closing the `TODO`;
+- the endpoint contention behind `epx 1 conflicts` going from 1 per disc
+  insertion to 0.
+
+What it would **not** buy, despite an earlier claim in `disc.c` to the
+contrary: unplug detection. `tuh_umount_cb()` fires for any device whose
+`connected` flag is set, and that flag is set in `enum_request_set_addr()` at
+SET ADDRESS -- the first step of enumeration, long before there is an
+INQUIRY/TUR chain to get stuck in. `disc.c` has relied on that callback
+correctly the whole time.
+
+So the trade is one cosmetic counter against a third permanently vendored
+file: upstream fixes stop reaching it, another hash to keep current, another
+re-apply on every SDK bump. Not worth it. If the retry loop ever causes a
+real failure rather than a counter reading 1, this is the place to revisit.
