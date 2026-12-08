@@ -444,10 +444,17 @@ static void producer_give_up(const char *why, uint32_t now) {
     producer_done = true;
     give_up_reason = why;
     set_fill_state(CD_READ_IDLE, now);
-    ASYNC_PRINTF("play: %s; playing out the %lu sectors already buffered"
-                 " (%lu s)\n",
-                 why, (unsigned long)cd_ring_level(),
-                 (unsigned long)(cd_ring_level() / CD_SECTORS_PER_SECOND));
+    uint32_t level = cd_ring_level();
+    if (level == 0) {
+        /* Nothing to play out: say so rather than announcing a play-out of
+         * zero sectors lasting zero seconds. */
+        ASYNC_PRINTF("play: %s; nothing buffered to play out\n", why);
+    } else {
+        ASYNC_PRINTF("play: %s; playing out the %lu sectors already buffered"
+                     " (%lu s)\n",
+                     why, (unsigned long)level,
+                     (unsigned long)(level / CD_SECTORS_PER_SECOND));
+    }
 }
 
 
@@ -1035,9 +1042,20 @@ static void play_task(void) {
         producer_give_up("usb stack not accepting commands", now);
     }
 
-    /* Pre-roll: let the consumer start once there is a cushion, or at once if
-     * the whole span is already buffered (a very short span). */
-    if (state == ST_PREROLL &&
+    /*
+     * Pre-roll: let the consumer start once there is a cushion, or at once if
+     * the whole span is already buffered (a very short span).
+     *
+     * The level > 0 guard is what stops a span that produced nothing at all
+     * from starting. `producer_done` with an empty ring is not a short span,
+     * it is a span that never got a single sector -- a `play` issued while
+     * the USB stack is wedged, say. Without the guard, pre-roll declared
+     * "buffered 0 sectors, starting", enabled the output, and the end-of-span
+     * test silenced it again one iteration later; core 1 could get a pop into
+     * that window and the report would blame the span for an underrun it
+     * could not possibly have avoided. Two of three attempts did.
+     */
+    if (state == ST_PREROLL && cd_ring_level() > 0 &&
         (cd_ring_level() >= PREROLL_SECTORS || producer_done)) {
         state = ST_PLAYING;
         audio_mode = AUDIO_PLAY;
@@ -1055,13 +1073,24 @@ static void play_task(void) {
      * wrong once the producer could give up early. After a give-up the cursor
      * never reaches span_end, so that test would never pass and playback
      * would underrun forever instead of ending.
+     *
+     * ST_PREROLL counts as well as ST_PLAYING, because a span that produced
+     * nothing now stays in pre-roll (see the guard above) and would otherwise
+     * sit there buffering an empty ring that nothing is going to fill.
      */
-    if (producer_done && state == ST_PLAYING && cd_ring_level() == 0) {
+    if (producer_done && cd_ring_level() == 0 &&
+        (state == ST_PLAYING || state == ST_PREROLL)) {
         audio_mode = AUDIO_SILENT;
         __dmb();
         const char *why = give_up_reason ? give_up_reason : "end of audio";
-        ASYNC_PRINTF("play: %s\n",
-                     give_up_reason ? "buffer played out" : "end of audio");
+        if (!give_up_reason) {
+            ASYNC_PRINTF("play: end of audio\n");
+        } else if (state == ST_PLAYING) {
+            ASYNC_PRINTF("play: buffer played out\n");
+        }
+        /* Nothing printed from pre-roll: producer_give_up() has already said
+         * there was nothing to play out, and transport_stop() names the
+         * reason. A third line would be two too many. */
         transport_stop(why);
         return;
     }

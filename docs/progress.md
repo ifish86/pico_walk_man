@@ -3219,3 +3219,81 @@ to one question that has not been asked yet: **does a replug clear it?**
 `hcd_device_close()` zeroes `*ep->buffer_control`, calls
 `hw_endpoint_reset_transfer()` and hands EPX back, so it should. If it does,
 the stub is a robustness improvement rather than an M8 requirement.
+
+## M8: the wedge persists, and what three more `play` attempts showed
+
+Three `play` commands after the wedge, with the drive still plugged in:
+
+```
+> play 3
+play: track 3, LBA 39267..215435 (39:08 of audio to the end of the span)
+buffering: track 3 00:00/05:38  ring 0%  drive BLOCKED  underruns 0/0/0
+play: no command accepted for 2000 ms after 77721 refusals;
+      epx held by ep 81, wanted by ep 02
+play: usb stack not accepting commands; ...
+play: stopped (usb stack not accepting commands)
+  elapsed       2.045 s
+```
+
+Two useful facts and one defect.
+
+**The watchdog is idempotent, and the firmware stays usable.** Each attempt
+costs 2.045 s and ends with the reason named. Before the fix the first attempt
+would have spun until power-cycled; now the wedge is a condition you can
+interrogate by asking, as many times as you like. That matters more than it
+sounds: a failure you can re-provoke on demand is one you can diagnose.
+
+**The EPX counter is a lifetime total, and it adds up.** 154,248 ->
+231,970 -> 309,713 across the three reports, and 309,713 - 231,970 = 77,743
+against that span's 77,725 refusals plus a few polls. So nothing is being
+lost or double-counted; the bus really is refusing every single attempt.
+
+### The defect: a span that produced nothing reported an underrun
+
+Two of the three attempts ended `UNDERRUNS: 1 ring, 1 starved`. The span never
+received a single sector, so there was no underrun to have -- blaming the span
+for failing to feed audio it never had is just wrong.
+
+The cause is in pre-roll:
+
+```c
+if (state == ST_PREROLL &&
+    (cd_ring_level() >= PREROLL_SECTORS || producer_done)) {
+```
+
+The `producer_done` disjunct is there for a legitimate case -- a span short
+enough to be buffered in full before pre-roll completes, which should start at
+once rather than wait for a cushion it will never reach. But `producer_done`
+with an *empty* ring is not a short span. It is a span that got nothing. The
+code announced `buffered 0 sectors, starting`, enabled the output, and the
+end-of-span test silenced it again an iteration later; core 1 only had to get
+one pop into that window to record a starve.
+
+The window is a few milliseconds, which is why it was 2 of 3 rather than 3 of
+3 -- and why reasoning about the odds is the wrong response. The guard removes
+the window:
+
+```c
+if (state == ST_PREROLL && cd_ring_level() > 0 &&
+    (cd_ring_level() >= PREROLL_SECTORS || producer_done)) {
+```
+
+That needed one consequence handled: a span with nothing in it now stays in
+pre-roll, so the end-of-span test has to fire there too, or it would sit
+buffering a ring that nothing is ever going to fill.
+
+```c
+if (producer_done && cd_ring_level() == 0 &&
+    (state == ST_PLAYING || state == ST_PREROLL)) {
+```
+
+The messages were tidied to match, since "playing out the 0 sectors already
+buffered (0 s)" followed by "buffer played out" described a play-out that
+never happened. A give-up with an empty ring now says `nothing buffered to
+play out`, and the pre-roll exit prints nothing of its own -- the give-up has
+already given the reason and `transport_stop()` repeats it.
+
+### Still unanswered
+
+The drive was never unplugged, so whether a replug clears EPX remains the open
+question, and with it whether `hcd_edpt_abort_xfer()` needs writing.
