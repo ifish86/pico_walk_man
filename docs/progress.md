@@ -2149,3 +2149,111 @@ the bus, repeatedly, is new, and there are two ways it could bite:
 | `stall 60` | expected to underrun -- finding the limit is the point |
 | `water 20 90` | a longer idle stretch and a bigger burst, still no underruns |
 | a track boundary | still gapless, now with a refill burst possibly across it |
+
+### First hardware run: the drive idles, and the limit is where it should be
+
+The alternation works, and the numbers are tighter than the predictions.
+
+**Steady state.** Sampling the 2 s status line:
+
+| Phase | Observed | Meaning |
+|---|---|---|
+| idle drain | 93% at 01:23 -> 50% at 01:43 | 1505 sectors in 20 s = **75.2 sectors/s** |
+| refill | 50% at 01:43 -> 92% at 01:49 | ~5 s burst, ~440 sectors/s delivered |
+
+The drain rate is the first thing worth stopping on. 75.2 sectors/s against a
+CD's exact 75.0 is not a coincidence and not a calibration -- the ring is being
+emptied by the I2S clock and nothing else, so measuring the drain measures the
+clock. The refill runs at roughly 1 MB/s, which is about 5.5x real time and
+faster than M5's 852 kB/s, because 16-sector commands are what the drive is
+good at.
+
+So the cycle is about 20 s idle and 5 s reading: **a duty cycle near 20%**,
+against the 17% predicted. The drive is idle four fifths of the time.
+
+### `stall 30`: comfortable
+
+```
+stall: no reads for 30 s; ring is 84% (2954 sectors, 39 s of audio)
+playing: track 1 00:43/04:11  ring 80%  drive STALL  underruns 0/0/0
+...
+playing: track 1 01:11/04:11  ring 20%  drive STALL  underruns 0/0/0
+stall: 30000 ms over, reads resume with ring at 20% (704 sectors)
+```
+
+84% to 20% is 2239 sectors in 30 s: 74.6 sectors/s, the same real-time drain.
+Thirty seconds with the drive sent nothing at all, `underruns 0/0/0`
+throughout, 9.4 s of audio still in hand at the end.
+
+### `stall 60`: the limit, and it arrives exactly where the arithmetic says
+
+This is the one that was supposed to fail, and the way it failed is worth more
+than the pass.
+
+```
+stall: no reads for 60 s; ring is 82% (2887 sectors, 38 s of audio)
+playing: track 1 02:49/04:11  ring  3%  drive STALL  underruns 0/0/0
+playing: track 1 02:50/04:11  ring  0%  drive STALL  underruns 13/13/0
+playing: track 1 02:50/04:11  ring  0%  drive STALL  underruns 163/163/0
+playing: track 1 02:50/04:11  ring  0%  drive STALL  underruns 313/313/0
+```
+
+Four separate things to read out of that.
+
+**The underrun count is a clock.** The counter steps by exactly 150 every
+status line. 150 half-buffers x 588 frames = 88,200 frames per 2 s =
+**44,100 frames/s.** While the ring was empty and every buffer was being
+filled with substituted silence, the I2S path was still clocking out at
+precisely the nominal sample rate. `late 0` the whole way through: the DMA
+never missed a deadline. The failure mode is not degradation, it is silence
+delivered on time.
+
+**The totals close.** 1600 underruns x 588 frames = 940,800 frames = **21.33 s
+of inserted silence.** The stall was 60 s and the buffer held 38.5 s, so
+21.5 s of silence was due. Measured 21.33 s. The buffer level, the drain rate,
+the stall length and the underrun count are four independent measurements and
+they agree to within two tenths of a second.
+
+**The position froze at 02:50 and stayed there** for the whole 21 s. That is
+the documented behaviour rather than a bug: position is `span_start +
+ring.popped`, so it is the position in the *data*. During an underrun the
+consumer pops nothing while the clock runs on, and the display lags by exactly
+the silence inserted. Asserted in M5, observed in M6.
+
+**The drive came back in about a second.** Reads resumed with the ring at 0%
+and 1513 underruns; by the next line the ring was at 8% and the count had
+stopped at 1600. Those 87 extra underruns are 87 x 588 / 44100 = **1.16 s**
+from the resume to the first sector landing, after sixty seconds of a silent
+bus. That retires the spin-down risk flagged above: whether the drive stayed
+spinning or restarted, 1.16 s against 23 s of headroom at the low watermark is
+not a threat. There was a 8% -> 6% dip on the next line as the consumer briefly
+outran the refill, then it climbed monotonically and never ran dry again --
+from empty, with no preroll.
+
+### What the anti-skip figure actually is, measured
+
+| Buffer state | Audio held | Survivable interruption |
+|---|---|---|
+| high watermark (95%) | 44.3 s | ~44 s |
+| low watermark (50%) | 23.3 s | ~23 s |
+| full (3499 sectors) | 46.6 s | -- |
+
+The second row is the honest number, because in steady state the low watermark
+is the worst case: it is the least the buffer ever holds. Section 5 of the
+proposal predicted "roughly 23 s left" at 50%; the drain measurement confirms
+it to three significant figures.
+
+A tolerance of 23 s of total read failure is in a different class from a
+Discman's few seconds.
+
+### Still outstanding for M6
+
+| Check | State |
+|---|---|
+| `play` then watch | **met** -- ~20 s idle, ~5 s read, repeating |
+| `stall 30` | **met** -- 0 underruns, 9.4 s margin |
+| `stall 60` | **met** -- underran at the predicted second, recovered clean |
+| sustained listen | **met** for the unstalled stretches |
+| the report | not yet -- `stats` after a clean span gives sectors/command and duty |
+| `water 20 90` | not yet |
+| a track boundary | not yet -- the run stayed inside track 1 |
