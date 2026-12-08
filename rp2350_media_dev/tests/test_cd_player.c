@@ -197,6 +197,10 @@ static void test_cd_extra(void) {
 
     CHECK_EQ(cd_player_first_audio(&toc), 1);
     CHECK_EQ(cd_player_last_audio(&toc), 3);
+    /* Three audio tracks, and the last one is numbered 3: on this disc the
+     * count and the last number agree. test_audio_count() covers the discs
+     * where they do not. */
+    CHECK_EQ(cd_player_audio_count(&toc), 3);
     CHECK_EQ(cd_player_next_audio(&toc, 3), CD_PLAYER_NO_TRACK);
 
     /* The span must stop at the data track, not run into it. Playing a data
@@ -394,12 +398,45 @@ static void test_empty_toc(void) {
     CHECK_EQ(cd_player_track_at(&toc, 0), CD_PLAYER_NO_TRACK);
 }
 
+/* The count of audio tracks is not the last audio track's number. A display
+ * that shows "TRACK 3 OF 2" is reporting one of these as the other. */
+static void test_audio_count(void) {
+    cd_toc_t toc;
+
+    CHECK_EQ(cd_player_audio_count(NULL), 0);
+
+    parse(real_disc, 12, 1, 11, &toc);
+    CHECK_EQ(cd_player_audio_count(&toc), 11);
+    CHECK_EQ(cd_player_last_audio(&toc), 11);
+
+    /* A data track first: two audio tracks, but the last is numbered 3. */
+    parse(data_first, 4, 1, 3, &toc);
+    CHECK_EQ(cd_player_audio_count(&toc), 2);
+    CHECK_EQ(cd_player_last_audio(&toc), 3);
+
+    /* A data track in the middle: three audio tracks numbered 1, 2 and 4. */
+    parse(data_middle, 5, 1, 4, &toc);
+    CHECK_EQ(cd_player_audio_count(&toc), 3);
+    CHECK_EQ(cd_player_last_audio(&toc), 4);
+
+    /* A data-only disc has none, so the display shows NO AUDIO rather than
+     * "TRACK 0 OF 0" over an empty transport. */
+    static const desc_t only_data[] = {
+        {1, 0x04, 0},
+        {CD_LEADOUT_TRACK, 0x04, 50000},
+    };
+    parse(only_data, 2, 1, 1, &toc);
+    CHECK_EQ(cd_player_audio_count(&toc), 0);
+    CHECK_EQ(cd_player_first_audio(&toc), CD_PLAYER_NO_TRACK);
+}
+
 int main(void) {
     test_real_disc_navigation();
     test_real_disc_spans();
     test_real_disc_every_sector();
     test_offset_edges();
     test_cd_extra();
+    test_audio_count();
     test_data_first();
     test_data_middle();
     test_no_leadout();

@@ -2386,3 +2386,230 @@ M6 is met. `water 20 90` is left as a demonstration of the tradeoff rather
 than a requirement: a 20/90 band is 2449 sectors, so about 33 s of drain and a
 7 s burst, at the cost of dropping the steady-state safety margin from 23 s to
 9 s. The console can show that whenever it is interesting.
+
+## M7 -- UI
+
+Acceptance: *"The OLED shows track number, elapsed time, and buffer fill. The
+console has a `help` command."* The console half has been there since M3, so
+this milestone is the display, plus the console cleanups M5 and M6 wrote down
+and did not act on.
+
+The panel is an SSD1306, 128x32, 0.91", on I2C1 at SDA GPIO2 / SCL GPIO3
+(proposal section 3, connector J9).
+
+### Three files, split along the line the constraints draw
+
+| File | SDK? | What it is |
+|---|---|---|
+| `ssd1306_fb.c` | no | framebuffer, 5x7 font, drawing, dirty tracking |
+| `ui.c` | no | the layout: a status struct in, a framebuffer out |
+| `ssd1306.c` | yes | I2C1, address probe, page writes |
+
+The reason the layout is pure, and not merely a nice-to-have: **everything
+that goes wrong with a 0.91" display goes wrong in the layout.** A string one
+character too long, a right-aligned field that runs off the panel, a two-digit
+track number overlapping the elapsed time. None of that is visible in a serial
+log, and all of it is miserable to find by squinting at a 22 mm screen.
+
+So `ui_render()` takes a plain struct and fills a framebuffer, with no I2C and
+no clock anywhere in it, and the host tests print the result as ASCII art.
+The layout was reviewed -- and two problems in it found -- before the panel
+was wired up at all. The same art is available on the running firmware through
+a new `screen` command, which works **even with nothing plugged into J9**,
+because rendering is not gated on a panel having answered.
+
+### The dirty-page design, and the bug in my first version of it
+
+A full 128x32 frame is 512 bytes, which over I2C at 400 kHz is 11.5 ms. The
+display lives on core 0 next to TinyUSB and the ring producer. M6 says that is
+harmless -- 19% drive duty cycle, refills at 5.6x real time -- but it is an
+avoidable stall in the loop that feeds a DAC, so the framebuffer tracks which
+of its four pages have actually changed and the driver sends at most one page
+(128 bytes, 2.9 ms) per main-loop iteration.
+
+My first version maintained the dirty mask in the write path: every store
+compared the byte it was about to write with the byte already there and set
+the page's bit only on a real change. That is the obvious design and it does
+not work, which the host test caught immediately:
+
+```
+  FAIL test_ui.c:279: fb.dirty == 0 (15 vs 0)
+```
+
+`ui_render()` clears the framebuffer and redraws it from scratch. So every
+inked page is blanked by the clear -- a change -- and re-inked by the draw --
+another change. The mask reads "all four pages dirty" on every render no
+matter what moved on screen. The optimisation would have done nothing at all
+while looking like it worked, and on hardware it would have shown up only as
+11.5 ms of I2C every refresh instead of 6 ms a second.
+
+The fix was to **derive** the mask instead of maintaining it. The framebuffer
+now carries a second copy of itself:
+
+```c
+typedef struct {
+    uint8_t data[SSD1306_FB_BYTES]; /* what should be on screen */
+    uint8_t sent[SSD1306_FB_BYTES]; /* what the panel was last given */
+    uint8_t force; /* bit p: resend page p even if it compares equal */
+} ssd1306_fb_t;
+```
+
+A page is dirty when the two differ. The write path got simpler -- it just
+writes -- and the mask cannot drift from the contents, because it is a
+comparison rather than a latch. It also means undoing a change makes the page
+clean again without the driver doing anything, which is exactly the property
+that lets the renderer stay stateless.
+
+The cost is 512 bytes of SRAM. The result is that a steady second of playback
+changes only the elapsed-time digits, which live in two pages: about 6 ms of
+I2C per second, and a screen that has not changed costs nothing at all.
+
+`force` exists for one specific case: a freshly zeroed framebuffer compares
+equal to its own shadow, so without it the driver would never send anything
+after init, and the panel would stay blank forever.
+
+### The layout
+
+```
+ y  0..13   elapsed time, scale 2        |  y  0..6   "TRK  3"   right
+                                         |  y  8..14  "OF 05:38" right
+ y 17..23   phase word, left             |            drive state / underruns, right
+ y 25..31   buffer bar, full width
+```
+
+Rendered by the host tests, at the worst case of every field at once -- track
+99 of 99, 99:59, a five-digit underrun count, a full buffer:
+
+```
+|..######......######................##########....######.....................................#####.####..#...#........###...###.|
+|##......##..##......##....####......##..........##......##.....................................#...#...#.#.#.........#...#.#...#|
+|..########....########......................##....########.....................................#...#...#.#...#........##....##..|
+|........##..........##....####..............##..........##........................###..#####........###...###........#####..###.|
+|..####........####....................######......####...........................#...#.#..............#.....#...##...#...#....#.|
+|####..#......###..#...#..###..#...#..###.......................................................#....###...###...###...###...###.|
+|#.....#####.#...#...#....###..#...#..####......................................................#....##....##....##....##....##..|
+|################################################################################################################################|
+```
+
+Decisions worth recording:
+
+- **One layout for all four transport states.** Stopped, buffering, playing
+  and paused draw the same fields in the same places. A display that
+  rearranges itself as the transport changes is harder to read than one that
+  does not, and the track count and buffer level are worth seeing while
+  stopped.
+- **No track, no time: a different screen.** No drive, no disc, reading the
+  TOC and a data-only disc each get a centred headline and a subtitle, because
+  there is nothing to put in the track and time fields and a big legible
+  message is the whole point.
+- **Underruns displace the drive state.** An underrun is the one thing on this
+  screen worth interrupting for, so it takes the field. The count is clamped
+  to five digits so the `!` cannot be pushed off the panel.
+- **The bar keeps its outline when empty**, so an empty buffer reads as "empty"
+  rather than as a display that has died.
+
+### Two findings from the host tests
+
+**Alignment is by glyph cell, not by ink.** The first right-alignment test
+asserted that the last lit pixel of a right-aligned field lands on the last
+column of the panel. It failed: `'1'` has a blank fifth column, so `"TRK 11"`
+stops one pixel short while `"TRK 18"` reaches the edge. The test was wrong,
+not the code -- aligning ink instead of cells would move the field sideways as
+the digits changed, which is the kind of flicker that looks like a loose
+connection. Cell alignment is now the documented contract and the test asserts
+the property that matters: equal-length strings land on the same grid whatever
+their glyphs.
+
+**`SSD1306_H` was both the panel height and an include guard.** `#define
+SSD1306_H 32` in `ssd1306_fb.h` and `#ifndef SSD1306_H` in `ssd1306.h`. The
+compiler said so immediately. Renamed to `SSD1306_WIDTH`/`SSD1306_HEIGHT`,
+which is clearer anyway.
+
+### The two register values that make a 0.91" panel work
+
+```c
+0xA8, 0x1F   /* multiplex ratio = 32 rows   (0x3F would be 64) */
+0xDA, 0x02   /* COM pin configuration       (0x12 would be 64-row) */
+```
+
+These are the usual reason a 128x32 module shows a doubled, interlaced-looking
+image, and what makes them a trap is that the wrong values still produce a
+*picture* -- so it reads as a layout bug rather than a configuration one. Both
+are named constants with the alternative written next to them.
+
+Also: `0xAF` (display on) is deliberately **not** in the init list. The panel's
+RAM contents at power-up are undefined, so turning it on before writing
+anything shows a frame of noise. `ssd1306_init()` configures, blanks all 512
+bytes, and only then turns the display on.
+
+### The display is optional, and that is a requirement
+
+J9 is a header. The panel can be absent, miswired, or pulled off by a Dupont
+lead mid-playback, and none of that may take down a player holding 23 s of
+audio and feeding a DAC from the other core. So:
+
+- every transfer has a timeout -- without a module fitted there are no bus
+  pull-ups at all, and a floating or shorted bus must not block;
+- eight consecutive failures disable the display and say so once, rather than
+  spending milliseconds per frame failing forever;
+- `ssd1306_init()` returning false is a normal outcome. The banner says what
+  it found and the firmware carries on.
+
+Both 0x3C and 0x3D are probed, and the banner reports every address that
+answered. That settles **proposal open item 1** empirically: J9 and the M1
+OLED footprint share I2C1, so two answers means both are fitted.
+
+### The console echo, fixed where it mattered
+
+M5 logged output like `pplaying:` and `auseplaying:` -- the echo of a typed
+`pause` interleaved with the 2-second status line. Anything printed from a
+task now goes through `ASYNC_PRINTF`, which erases the prompt and the partial
+input, prints, and puts them back.
+
+That also required clearing `line_len` *before* `run_line()` rather than
+after, so that an async print reached from inside a command does not redraw a
+line the user has already submitted.
+
+**What it does not cover:** `disc.c` prints its own messages (`disc: spinning
+up...`, media changes) and is shared with three other firmwares, so those can
+still land mid-input. They are event-driven and happen a few times per disc
+insertion rather than every two seconds, which is why this was not worth
+reaching into shared code for.
+
+### Host tests
+
+| Suite | Checks |
+|---|---|
+| `ssd1306_fb` | 371 |
+| `ui` | 950 |
+| `cd_player` | 187 (was 173: `cd_player_audio_count`) |
+
+`cd_player_audio_count()` is new because the count of audio tracks is not the
+last audio track's number -- a data track anywhere but the end makes them
+differ, and a display showing "TRACK 3 OF 2" is reporting one as the other.
+
+Run `./test_ui -v` to print every screen as ASCII art.
+
+Total: **166,009 checks, all passing.** `play.uf2` is 125,952 bytes, up from
+114,176; all six targets build with zero warnings.
+
+### What hardware has to settle
+
+| Check | Expected |
+|---|---|
+| boot with the panel on J9 | `oled      : SSD1306 128x32 at 0x3c on I2C1 (SDA GPIO2, SCL GPIO3)` |
+| boot with J9 empty | `oled      : none found ...; running without a display`, then normal playback |
+| the panel at rest | `NO DRIVE` or `NO DISC`, centred and legible |
+| `screen` | 32 rows of ASCII matching what the panel shows |
+| `play` then watch | elapsed time ticking, bar filling, `TRK n OF m` correct |
+| a track boundary | the track number and length change, the time restarts |
+| `pause` | `PAUSED` on the panel, time and bar frozen |
+| sustained playback | `underruns 0/0/0` -- the display must not cost an underrun |
+| typing while playing | the status line no longer splits the echo |
+| pull J9 out mid-playback | audio continues; after 8 failures the panel is given up on |
+
+The last two rows are the ones worth the trouble. The display adds I2C traffic
+to the core that services USB, and the whole claim of this milestone is that
+it is free: if `stats` after a few minutes with the panel running shows
+anything other than `no underruns.`, the one-page-per-iteration policy is not
+enough and the next step is to move the panel onto DMA.

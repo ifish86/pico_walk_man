@@ -53,6 +53,12 @@
 uint8_t cd_player_first_audio(const cd_toc_t *toc);
 uint8_t cd_player_last_audio(const cd_toc_t *toc);
 
+/* How many playable audio tracks the disc has. Not the same as the last audio
+ * track's number: a CD-Extra disc ends in a data track, and a disc can in
+ * principle have a data track between two audio ones, so "11" and "track 11"
+ * are different questions. The display shows this as the "of N" figure. */
+uint8_t cd_player_audio_count(const cd_toc_t *toc);
+
 /* The next/previous audio track by number, skipping data tracks. */
 uint8_t cd_player_next_audio(const cd_toc_t *toc, uint8_t from);
 uint8_t cd_player_prev_audio(const cd_toc_t *toc, uint8_t from);

@@ -117,6 +117,8 @@ set(CD_PURE_SOURCES
     src/cd_read.c
     src/cd_tone.c
     src/cd_player.c
+    src/ssd1306_fb.c
+    src/ui.c
 )
 
 # ---- M0: PSRAM fill / verify / throughput -------------------------------
@@ -241,6 +243,7 @@ pico_add_extra_outputs(i2s_test)
 add_executable(play
     src/play.c
     src/disc.c
+    src/ssd1306.c
     src/board_init.c
     src/cd_ring.c
     src/i2s.c
@@ -256,6 +259,7 @@ target_link_libraries(play
     pico_stdlib
     pico_multicore
     tinyusb_host
+    hardware_i2c
     hardware_pio
     hardware_dma
     hardware_psram

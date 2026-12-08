@@ -48,6 +48,16 @@ uint8_t cd_player_last_audio(const cd_toc_t *toc) {
     return CD_PLAYER_NO_TRACK;
 }
 
+uint8_t cd_player_audio_count(const cd_toc_t *toc) {
+    uint8_t n = 0;
+    for (int t = 1; t <= CD_MAX_TRACKS; t++) {
+        if (playable(toc, (uint8_t)t) != NULL) {
+            n++;
+        }
+    }
+    return n;
+}
+
 uint8_t cd_player_next_audio(const cd_toc_t *toc, uint8_t from) {
     if (toc == NULL) {
         return CD_PLAYER_NO_TRACK;

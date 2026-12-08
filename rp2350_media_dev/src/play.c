@@ -74,6 +74,8 @@
 #include "cd_toc.h"
 #include "disc.h"
 #include "i2s.h"
+#include "ssd1306.h"
+#include "ui.h"
 
 /*
  * Audio buffered before the consumer is allowed to start. Two seconds, which
@@ -219,6 +221,46 @@ static uint8_t stage[CD_READ_MAX_SECTORS_PER_CMD * CD_SECTOR_BYTES];
 /* Substituted for a sector that will not read (section 6). */
 static const uint8_t silence[CD_SECTOR_BYTES] = {0};
 
+/* --- Console line editing ----------------------------------------------- */
+
+/*
+ * The partial input line lives up here, above everything that prints, because
+ * the status line and the transport messages are emitted from tasks while the
+ * user may be halfway through typing a command. In M5 and M6 that produced
+ * output like "pplaying:" and "auseplaying:" -- the echo of "pause"
+ * interleaved with a status line, which is ugly and, worse, makes a log hard
+ * to read back.
+ *
+ * So anything printed asynchronously goes through ASYNC_PRINTF, which erases
+ * the prompt and whatever has been typed, prints, then puts them back.
+ */
+static char line[64];
+static size_t line_len;
+
+static void console_hide(void) {
+    /* "> " plus the typed characters, overwritten with spaces. A terminal
+     * that does not honour \r is no worse off than it is today. */
+    putchar('\r');
+    for (size_t i = 0; i < line_len + 2; i++) {
+        putchar(' ');
+    }
+    putchar('\r');
+}
+
+static void console_show(void) {
+    printf("> ");
+    for (size_t i = 0; i < line_len; i++) {
+        putchar(line[i]);
+    }
+}
+
+#define ASYNC_PRINTF(...)      \
+    do {                       \
+        console_hide();        \
+        printf(__VA_ARGS__);   \
+        console_show();        \
+    } while (0)
+
 /* --- Helpers ------------------------------------------------------------ */
 
 static const char *state_str(void) {
@@ -316,7 +358,7 @@ static bool stalling(uint32_t now) {
     }
     if ((int32_t)(now - stall_until_ms) >= 0) {
         stall_active = false;
-        printf("stall: %lu ms over, reads resume with ring at %lu%% (%lu sectors)\n",
+        ASYNC_PRINTF("stall: %lu ms over, reads resume with ring at %lu%% (%lu sectors)\n",
                (unsigned long)stall_ms_requested,
                (unsigned long)(cd_ring_fill_permille() / 10u),
                (unsigned long)cd_ring_level());
@@ -672,6 +714,85 @@ static void transport_skip(bool forward) {
 
 /* --- The playback loop -------------------------------------------------- */
 
+/* --- Display (core 0) --------------------------------------------------- */
+
+/*
+ * The panel is redrawn at UI_INTERVAL_MS, but pages are pushed one per main
+ * loop iteration from main(), not from here. The split matters: rendering is
+ * a few thousand clipped pixel writes into SRAM and costs microseconds, while
+ * each page is 2.9 ms of blocking I2C on the core that also services TinyUSB.
+ * Throttling the cheap half and spreading the expensive half over loop
+ * iterations keeps the worst-case stall at one page even when the whole
+ * screen changes.
+ *
+ * Rendering happens whether or not a panel answered the probe, so the
+ * `screen` command can show the layout over UART with nothing plugged into
+ * J9 -- which is how the layout gets checked on hardware before the display
+ * is wired up.
+ */
+#define UI_INTERVAL_MS 200
+
+static ssd1306_fb_t oled;
+static uint32_t next_ui_ms;
+
+static ui_phase_t ui_phase(void) {
+    switch (state) {
+        case ST_PREROLL: return UI_BUFFERING;
+        case ST_PLAYING: return UI_PLAYING;
+        case ST_PAUSED:  return UI_PAUSED;
+        case ST_STOPPED: break;
+    }
+    /* Stopped: what the drive and the disc are doing is the interesting
+     * thing, and it is the state the display spends most of its life in. */
+    if (!disc_present()) {
+        return UI_NO_DRIVE;
+    }
+    if (!disc_ready()) {
+        return UI_NO_DISC;
+    }
+    if (!disc_has_toc()) {
+        return UI_READING;
+    }
+    if (cd_player_first_audio(disc_toc()) == CD_PLAYER_NO_TRACK) {
+        return UI_NO_AUDIO;
+    }
+    return UI_STOPPED;
+}
+
+static void ui_build(ui_status_t *st) {
+    const cd_toc_t *toc = disc_toc();
+    *st = (ui_status_t){0};
+    st->phase = ui_phase();
+    st->track_count = cd_player_audio_count(toc);
+
+    if (state != ST_STOPPED) {
+        uint32_t lba = playing_lba();
+        st->track = cd_player_track_at(toc, lba);
+        st->elapsed_sectors = cd_player_track_offset(toc, st->track, lba);
+        st->length_sectors = cd_player_track_length(toc, st->track);
+    } else {
+        /* Nothing playing: name the track `play` would start from, and leave
+         * the length at 0 so the second line falls back to "OF <count>". */
+        st->track = cd_player_first_audio(toc);
+    }
+
+    st->ring_permille = (uint16_t)cd_ring_fill_permille();
+    cd_ring_stats_t r;
+    cd_ring_get_stats(&r);
+    st->underruns = r.underruns;
+    st->drive = (state == ST_STOPPED) ? NULL : drive_str();
+}
+
+static void ui_task(uint32_t now) {
+    if ((int32_t)(now - next_ui_ms) < 0) {
+        return;
+    }
+    next_ui_ms = now + UI_INTERVAL_MS;
+    ui_status_t st;
+    ui_build(&st);
+    ui_render(&oled, &st);
+}
+
 static void play_task(void) {
     if (state == ST_STOPPED) {
         return;
@@ -717,7 +838,7 @@ static void play_task(void) {
         state = ST_PLAYING;
         audio_mode = AUDIO_PLAY;
         __dmb();
-        printf("play: buffered %lu sectors, starting\n",
+        ASYNC_PRINTF("play: buffered %lu sectors, starting\n",
                (unsigned long)cd_ring_level());
     }
 
@@ -727,7 +848,7 @@ static void play_task(void) {
         played_sectors() >= (span_end - span_start) && cd_ring_level() == 0) {
         audio_mode = AUDIO_SILENT;
         __dmb();
-        printf("play: end of audio\n");
+        ASYNC_PRINTF("play: end of audio\n");
         transport_stop("end of audio");
         return;
     }
@@ -751,7 +872,7 @@ static void play_task(void) {
     cd_ring_get_stats(&r);
     media_i2s_stats_t a;
     media_i2s_get_stats(&a);
-    printf("%s: track %u %s/%s  ring %lu%%  drive %s  underruns %llu/%lu/%lu\n",
+    ASYNC_PRINTF("%s: track %u %s/%s  ring %lu%%  drive %s  underruns %llu/%lu/%lu\n",
            state_str(), tr, pos, len,
            (unsigned long)(cd_ring_fill_permille() / 10u), drive_str(),
            (unsigned long long)r.underruns,
@@ -817,6 +938,38 @@ static void cmd_status(void) {
            (unsigned long)((uint64_t)cd_ring_usable() * water_high_pct / 100u));
 }
 
+/*
+ * The framebuffer as ASCII over UART. The only way to check the layout when
+ * the panel is not in front of you -- or not fitted at all, since ui_task()
+ * renders regardless of whether a panel answered.
+ *
+ * 32 rows of 128 characters is 4.2 kB, which at 115200 baud blocks core 0 for
+ * about 370 ms. That is deliberate and safe rather than overlooked: the ring
+ * holds at least 23 s of audio at the low watermark, so 370 ms of not reading
+ * the drive costs 28 sectors of headroom out of 1749.
+ */
+static void cmd_screen(void) {
+    char row[SSD1306_WIDTH + 1];
+    ui_status_t st;
+    ui_build(&st);
+    ui_render(&oled, &st);
+
+    printf("\n%ux%u, phase %s, dirty pages %02x\n", SSD1306_WIDTH, SSD1306_HEIGHT,
+           ui_phase_word(st.phase), ssd1306_fb_dirty_mask(&oled));
+    for (int y = 0; y < SSD1306_HEIGHT; y++) {
+        ssd1306_fb_row_str(&oled, y, row, sizeof(row));
+        printf("|%s|\n", row);
+    }
+    if (ssd1306_present()) {
+        printf("oled: 0x%02x, %lu I2C errors\n", ssd1306_address(),
+               (unsigned long)ssd1306_errors());
+    } else {
+        printf("oled: not present%s\n",
+               ssd1306_errors() ? " (gave up after I2C errors)" : "");
+    }
+    printf("\n");
+}
+
 static void cmd_help(void) {
     printf(
         "\ncommands:\n"
@@ -832,7 +985,8 @@ static void cmd_help(void) {
         "  chunk <n>         sectors per READ CD command (1..%u)\n"
         "  water <lo> <hi>   read-ahead watermarks, %% of the ring (now %u/%u)\n"
         "  stall <seconds>   stop reading, to prove the buffer carries playback\n"
-        "  mon               toggle the periodic status line\n\n",
+        "  mon               toggle the periodic status line\n"
+        "  screen            print what the OLED is showing, as text\n\n",
         (unsigned)CD_PLAYER_RESTART_SECONDS,
         (unsigned)CD_READ_MAX_SECTORS_PER_CMD,
         (unsigned)CD_RING_LOW_WATERMARK_PCT,
@@ -871,9 +1025,6 @@ static bool word_is(const char **p, const char *word) {
     *p = s + n;
     return true;
 }
-
-static char line[64];
-static size_t line_len;
 
 static void run_line(void) {
     const char *p = line;
@@ -964,6 +1115,8 @@ static void run_line(void) {
                    (unsigned long)((uint64_t)cd_ring_usable() * lo / 100u),
                    (unsigned long)((uint64_t)cd_ring_usable() * hi / 100u));
         }
+    } else if (word_is(&p, "screen")) {
+        cmd_screen();
     } else if (word_is(&p, "mon")) {
         monitor = !monitor;
         printf("mon: %s\n", monitor ? "on" : "off");
@@ -978,9 +1131,12 @@ static void console_task(void) {
         if (c == '\r' || c == '\n') {
             printf("\n");
             line[line_len] = '\0';
-            run_line();
+            /* Cleared BEFORE run_line(), so that an ASYNC_PRINTF reached
+             * from a command does not redraw a line the user has already
+             * submitted. run_line() reads `line`, which stays terminated. */
             line_len = 0;
-            printf("> ");
+            run_line();
+            console_show();
         } else if (c == 8 || c == 127) {
             if (line_len > 0) {
                 line_len--;
@@ -998,7 +1154,7 @@ static void console_task(void) {
 
 int main(void) {
     media_stdio_early();
-    printf("\n\n=== M5: playback ===\n");
+    printf("\n\n=== playback with display (M7) ===\n");
     printf("boot      : alive at %lu kHz; configuring clock and PSRAM...\n",
            (unsigned long)(clock_get_hz(clk_sys) / 1000u));
 
@@ -1030,6 +1186,28 @@ int main(void) {
     sleep_ms(50);
     printf("audio     : core 1 running, output silent\n");
 
+    /* After the clock change: the I2C divisor is derived from clk_peri, so
+     * bringing the panel up any earlier would leave it at the wrong baud. */
+    bool oled_ok = ssd1306_init();
+    if (oled_ok) {
+        printf("oled      : SSD1306 128x32 at 0x%02x on I2C%d"
+               " (SDA GPIO%d, SCL GPIO%d)\n",
+               ssd1306_address(), PICO_DEFAULT_I2C,
+               PICO_DEFAULT_I2C_SDA_PIN, PICO_DEFAULT_I2C_SCL_PIN);
+        if (ssd1306_probed() == 3u) {
+            /* docs/project_proposal.md open item 1: J9 and the M1 OLED
+             * footprint share I2C1. Two answers means both are fitted. */
+            printf("oled      : NOTE 0x3c and 0x3d both answered -- two"
+                   " displays on I2C1\n");
+        }
+        ssd1306_fb_all_dirty(&oled);
+    } else {
+        printf("oled      : none found at 0x%02x or 0x%02x on I2C%d;"
+               " running without a display\n",
+               SSD1306_ADDR_PRIMARY, SSD1306_ADDR_SECONDARY, PICO_DEFAULT_I2C);
+        printf("oled      : `screen` still prints the layout over UART\n");
+    }
+
     disc_init();
     printf("usb       : host started; waiting for a drive\n");
     printf("\nIf the DAC is silent, check its SCK pin is tied to GND"
@@ -1040,6 +1218,11 @@ int main(void) {
     for (;;) {
         disc_task();
         play_task();
+        /* Rendering is throttled inside ui_task(); the page push is not, so
+         * a whole-screen change drains over the next four iterations rather
+         * than blocking for 11.5 ms in one. */
+        ui_task(to_ms_since_boot(get_absolute_time()));
+        ssd1306_task(&oled);
         console_task();
     }
 }
