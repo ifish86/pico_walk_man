@@ -146,6 +146,27 @@ typedef enum {
 
 static state_t  state;
 static uint8_t  span_track;  /* track the span was started from */
+
+/*
+ * The TOC the span was resolved from, and whether it is current.
+ *
+ * disc_toc() goes NULL the instant the tray opens, and the player then keeps
+ * playing for as long as the buffer lasts -- which is the entire point of the
+ * buffer. But everything shown about *position* (which track, how far into it,
+ * how long it is) is TOC arithmetic, so reading it from disc.c blanks the
+ * readout at exactly the moment the anti-skip buffer is doing its job: the
+ * first eject-while-playing test printed `track 0 00:00/00:00` over 37 s of
+ * music that was playing perfectly.
+ *
+ * So the span keeps its own copy, taken when the span is resolved and dropped
+ * when it ends. ~1.6 kB, and it cannot go stale within a span: the sectors in
+ * the ring came from this disc, so this is the TOC that describes them.
+ *
+ * Transport commands still use disc_toc(), because starting or skipping needs
+ * a disc that is actually in the drive.
+ */
+static cd_toc_t span_toc;
+static bool     span_toc_valid;
 static uint32_t span_start;  /* first LBA of the span */
 static uint32_t span_end;    /* one past the last LBA of the span */
 static uint32_t lba_next;    /* producer cursor */
@@ -317,6 +338,12 @@ static const char *state_str(void) {
 
 /* Sectors the consumer has played since the span began. Every span starts
  * with a ring reset, so the ring's own counter is the span position. */
+/* The TOC to do position arithmetic against: the span's copy while a span is
+ * running, the drive's otherwise (which is what the stopped display wants). */
+static const cd_toc_t *pos_toc(void) {
+    return span_toc_valid ? &span_toc : disc_toc();
+}
+
 static uint32_t played_sectors(void) {
     cd_ring_stats_t s;
     cd_ring_get_stats(&s);
@@ -694,6 +721,7 @@ static void transport_stop(const char *why) {
     stall_active = false;
     span_gen++;
     span_track = CD_PLAYER_NO_TRACK;
+    span_toc_valid = false;
     span_start = span_end = lba_next = 0;
 }
 
@@ -720,6 +748,8 @@ static bool transport_play(uint8_t track) {
 
     span_gen++;
     span_track = track;
+    span_toc = *toc;
+    span_toc_valid = true;
     span_start = start;
     span_end = end;
     lba_next = start;
@@ -765,7 +795,7 @@ static void transport_pause(void) {
     __dmb();
     state = ST_PAUSED;
     /* The producer keeps filling: pausing is free buffer. */
-    const cd_toc_t *toc = disc_toc();
+    const cd_toc_t *toc = pos_toc();
     uint32_t lba = playing_lba();
     char pos[16];
     cd_format_mmss(cd_player_track_offset(toc, cd_player_track_at(toc, lba), lba),
@@ -882,7 +912,7 @@ static ui_phase_t ui_phase(void) {
 }
 
 static void ui_build(ui_status_t *st) {
-    const cd_toc_t *toc = disc_toc();
+    const cd_toc_t *toc = pos_toc();
     *st = (ui_status_t){0};
     st->phase = ui_phase();
     st->track_count = cd_player_audio_count(toc);
@@ -1044,7 +1074,7 @@ static void play_task(void) {
     }
     next_monitor_ms = now + MONITOR_INTERVAL_MS;
 
-    const cd_toc_t *toc = disc_toc();
+    const cd_toc_t *toc = pos_toc();
     uint32_t lba = playing_lba();
     uint8_t tr = cd_player_track_at(toc, lba);
     char pos[16], len[16];
@@ -1091,7 +1121,7 @@ static void cmd_toc(void) {
 static void cmd_status(void) {
     printf("state       %s\n", state_str());
     if (state != ST_STOPPED) {
-        const cd_toc_t *toc = disc_toc();
+        const cd_toc_t *toc = pos_toc();
         uint32_t lba = playing_lba();
         uint8_t tr = cd_player_track_at(toc, lba);
         char pos[16], len[16], spn[16];

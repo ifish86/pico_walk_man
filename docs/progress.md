@@ -3032,3 +3032,108 @@ The duty-cycle row is the one that matters most, because it is the one that
 can regress silently. The last row is worth checking because it determines
 whether `hcd_edpt_abort_xfer()` still needs writing: if a replug recovers,
 the wedge is survivable without a reset, which is what M8's criterion asks.
+
+## M8 hardware: eject while playing, after the fix
+
+36 minutes of continuous playback from track 1, then the tray button at
+`track 9 00:45`.
+
+```
+play: disc removed; playing out the 2809 sectors already buffered (37 s)
+... 37 s of music, ring draining 80% -> 2% ...
+play: buffer played out
+play: stopped (disc removed)
+
+--- playback report (disc removed) ---
+  played        35:58 of audio (161872 sectors)
+  elapsed       2159.405 s
+  ring          pushed 161872, drops 0, underruns 0
+  i2s           95223660 frames out (2159.413 s), starved 0, late 0
+  drive         10117 commands for 161872 sectors (16.0 per command)
+                0 retries, 0 short, 0 silenced (worst run 0), 0 submits refused
+  duty cycle    reading 381.2 s of 2159.4 s (17%) in 83 bursts
+  epx           1 conflicts, 0 stale avail
+                first conflict: held by ep 81, wanted by ep 02
+  no underruns.
+```
+
+The defect is gone: 2345 underruns became 0, and the stop is named rather
+than being a spin that had to be ended by hand.
+
+### What the numbers say
+
+**The duty cycle did not regress.** 17% in 83 bursts, where M6 measured 19% in
+14 -- and the drop is the right direction for the right reason, since M6's 19%
+was a 6-minute run carrying its opening fill, which a 36-minute run amortises
+away. 2159.4 s / 83 = **26.0 s per cycle** against 25.6 s predicted from the
+watermarks (1575 sectors of drain at 75/s, plus 4.6 s of fill). So the
+idle-gap TURs are not filling the silence -- the row that mattered most,
+because it is the one that could have regressed without saying so.
+
+**Every command was full-size.** 10117 x 16 = 161,872 exactly, so not one
+chunk was fragmented or retried across 36 minutes. 10,117 commands where M5's
+rate would have needed roughly 135,000.
+
+**The fill rate is consistent with M6.** 1919 sectors per burst (1575 of
+drain plus the 4.6 s the consumer keeps taking) in 4.59 s is 983 kB/s, against
+the ~990 kB/s measured in M6.
+
+**fs, a third time.** 95,223,660 frames in 2159.413 s is 44,096.4 Hz, within
+1 ppm of the 44,097.2 Hz the clock arithmetic predicts, over a span long
+enough that it is no longer a rounding artefact.
+
+**Eight track boundaries, gaplessly.** Tracks 1 through 9 with `underruns
+0/0/0` throughout and no boundary visible in the ring trace, which is what the
+span abstraction is supposed to buy: there is no code at a boundary to get
+wrong.
+
+This also retires M4's 10-minute criterion with something much stronger than
+the tone it asked for, and with numbers attached, which the earlier full-disc
+play did not have.
+
+### What this test did NOT exercise
+
+The last status line before the eject reads `drive idle`. The disc left during
+an idle gap, so no bulk read was outstanding, the TUR found the tray open, and
+the clean path took it from there. `0 submits refused` proves it: the submit
+watchdog never fired, and neither did the consecutive-bad limit.
+
+So of the four changes, only change 4 (idle-gap polling plus the media check)
+was tested. **The EPX wedge path is still unverified.** At a 17% duty cycle an
+eject lands in a read burst about one time in six, so the way to reach it is
+to eject immediately after a `drive read` line appears. What should happen
+then is the 5 s command timeout, submits refused for 2 s, and
+`usb stack not accepting commands` -- reaching the same clean stop by the
+other road.
+
+### A regression the test exposed, and the fix
+
+During the 37-second play-out every status line read `track 0 00:00/00:00`.
+
+`disc_toc()` returns NULL the instant the tray opens, and all four position
+readouts -- the monitor line, `status`, `pause` and the OLED -- derived track,
+offset and length from it. So the readout blanked at precisely the moment the
+anti-skip buffer was doing the thing it exists to do.
+
+The fix is to give the span its own copy of the TOC, taken when the span is
+resolved and dropped when it ends:
+
+```c
+static cd_toc_t span_toc;
+static bool     span_toc_valid;
+
+static const cd_toc_t *pos_toc(void) {
+    return span_toc_valid ? &span_toc : disc_toc();
+}
+```
+
+~1.6 kB, and it cannot go stale within a span: the sectors in the ring came
+from that disc, so that is the TOC which describes them. It also keeps
+working across a track boundary during the play-out, which a cached
+current-track triple could not -- with no TOC there is no way to know the
+boundary went past.
+
+Transport commands keep using `disc_toc()`. Starting or skipping needs a disc
+that is actually in the drive, and `transport_skip()` already refuses on
+`!disc_has_toc()`, which is the correct answer while playing out a disc that
+has gone.
