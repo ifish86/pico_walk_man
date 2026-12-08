@@ -1,3 +1,4 @@
+#include "cd_msf.h"
 #include "cd_read.h"
 #include "test_util.h"
 
@@ -52,6 +53,72 @@ static void test_plan_returns_zero_when_blocked(void) {
     /* Track finished. */
     CHECK_EQ(cd_read_plan_chunk(0, 1000, 16), 0u);
     CHECK_EQ(cd_read_plan_chunk(0, 0, 16), 0u);
+}
+
+static void test_failure_action(void) {
+    const uint32_t cap = CD_READ_MAX_CONSECUTIVE_BAD;
+
+    /* Retries come first and are per sector: the run length is irrelevant
+     * until the sector itself has been given up on. */
+    for (uint32_t a = 0; a < CD_READ_MAX_RETRIES; a++) {
+        CHECK_EQ(cd_read_failure_action(a, 0, cap), CD_READ_RETRY);
+        CHECK_EQ(cd_read_failure_action(a, cap, cap), CD_READ_RETRY);
+        CHECK_EQ(cd_read_failure_action(a, 1000000, cap), CD_READ_RETRY);
+    }
+
+    /* Once the attempts are spent, a short run substitutes and carries on --
+     * which is the scratch case, and the only behaviour section 6 asks for. */
+    CHECK_EQ(cd_read_failure_action(CD_READ_MAX_RETRIES, 0, cap), CD_READ_SUBSTITUTE);
+    CHECK_EQ(cd_read_failure_action(CD_READ_MAX_RETRIES, cap - 1, cap), CD_READ_SUBSTITUTE);
+
+    /* And a long one gives up -- the missing-disc case. The boundary is
+     * exact: `cap` sectors may be substituted, the next failure stops. */
+    CHECK_EQ(cd_read_failure_action(CD_READ_MAX_RETRIES, cap, cap), CD_READ_GIVE_UP);
+    CHECK_EQ(cd_read_failure_action(CD_READ_MAX_RETRIES, cap + 1, cap), CD_READ_GIVE_UP);
+    CHECK_EQ(cd_read_failure_action(99, 1000000, cap), CD_READ_GIVE_UP);
+
+    /* Count the substitutions a full sweep allows, which is the number that
+     * turns into seconds of silence on the bench. */
+    uint32_t substitutes = 0;
+    for (uint32_t run = 0;; run++) {
+        cd_read_action_t a = cd_read_failure_action(CD_READ_MAX_RETRIES, run, cap);
+        if (a == CD_READ_GIVE_UP) {
+            break;
+        }
+        CHECK_EQ(a, CD_READ_SUBSTITUTE);
+        substitutes++;
+    }
+    CHECK_EQ(substitutes, cap);
+    CHECK_EQ(cap, 75u);
+    CHECK_EQ(cap / CD_SECTORS_PER_SECOND, 1u); /* one second of silence */
+
+    /* 0 means no limit: the escape hatch for a disc worth salvaging however
+     * much of it is unreadable. */
+    CHECK_EQ(cd_read_failure_action(CD_READ_MAX_RETRIES, 0, 0), CD_READ_SUBSTITUTE);
+    CHECK_EQ(cd_read_failure_action(CD_READ_MAX_RETRIES, 1000000, 0), CD_READ_SUBSTITUTE);
+
+    /* A cap of 1 tolerates exactly one lost sector. */
+    CHECK_EQ(cd_read_failure_action(CD_READ_MAX_RETRIES, 0, 1), CD_READ_SUBSTITUTE);
+    CHECK_EQ(cd_read_failure_action(CD_READ_MAX_RETRIES, 1, 1), CD_READ_GIVE_UP);
+
+    /* Never RETRY forever and never two answers for one input: sweep the
+     * whole interesting space and check the action is monotonic in the run
+     * length, since a policy that oscillated would be unpredictable on a
+     * disc that is marginal rather than broken. */
+    for (uint32_t m = 0; m <= 8; m++) {
+        bool given_up = false;
+        for (uint32_t run = 0; run <= 20; run++) {
+            cd_read_action_t a = cd_read_failure_action(CD_READ_MAX_RETRIES, run, m);
+            if (a == CD_READ_GIVE_UP) {
+                given_up = true;
+            } else {
+                CHECK(!given_up); /* never goes back to substituting */
+                CHECK_EQ(a, CD_READ_SUBSTITUTE);
+            }
+        }
+        /* Every finite cap is eventually reached; 0 never gives up. */
+        CHECK_EQ(given_up, m > 0);
+    }
 }
 
 static void test_throughput_arithmetic(void) {
@@ -151,6 +218,7 @@ int main(void) {
     test_plan_never_exceeds_the_ceiling();
     test_plan_returns_zero_when_blocked();
     test_chunk_worth_issuing();
+    test_failure_action();
     test_throughput_arithmetic();
     test_speed_request();
     TEST_REPORT("cd_read");

@@ -156,6 +156,47 @@ static bool     producer_done;
 static uint32_t isolate_until_lba;
 static uint32_t sector_attempts;
 
+/*
+ * Sectors substituted in an unbroken run, and the run length to tolerate.
+ *
+ * M8 found that the per-sector policy above cannot tell a scratch from a
+ * missing disc: both fail every read, and "substitute silence and move on"
+ * would carry a disc that is not there all the way to the lead-out. The
+ * discriminator is the run length, and `cd_read_failure_action()` applies it.
+ */
+static uint32_t consecutive_bad;
+static uint32_t bad_max = CD_READ_MAX_CONSECUTIVE_BAD;
+
+/*
+ * Why the producer stopped early, or NULL if it reached the end of the span.
+ *
+ * Giving up does not stop playback: up to 44 s of audio is already in PSRAM
+ * and is perfectly good, so the producer stops and the consumer plays it out,
+ * ending through the normal end-of-span path. Discarding a buffer that is
+ * already paid for would be a worse failure than the one being reported.
+ */
+static const char *give_up_reason;
+
+/*
+ * Submit failures, which are a different animal from read failures.
+ *
+ * `disc_submit()` refusing is normally transient -- the slot is busy, or the
+ * shared EPX register set is in use -- and the right response is to try again
+ * next loop. But the loop runs tens of thousands of times a second, so a
+ * count-based bound here is meaningless: ordinary contention would exhaust it
+ * in microseconds and substitute silence for sectors that read perfectly.
+ *
+ * M8's wedge made that concrete. A timed-out transfer cannot be cancelled on
+ * this port, EPX stays occupied, and every submit is refused -- 2,066,606 of
+ * them in 45 seconds. So the bound is TIME: if nothing has been accepted for
+ * SUBMIT_STALL_MS while the policy wants to be reading, the stack is wedged
+ * rather than busy, and spinning will not fix it.
+ */
+static bool     submit_failing;
+static uint32_t submit_fail_since_ms;
+static uint32_t stat_submit_fails;
+#define SUBMIT_STALL_MS 2000
+
 static uint32_t in_flight_sectors;
 static uint32_t chunk_pref = CD_READ_DEFAULT_SECTORS_PER_CMD;
 
@@ -177,6 +218,7 @@ static uint32_t stat_cmds;
 static uint32_t stat_sectors_bad;
 static uint32_t stat_retries;
 static uint32_t stat_short_xfers;
+static uint32_t stat_bad_run_max; /* worst run of substituted sectors */
 static uint32_t stat_start_ms;
 /* media_i2s_reset_stats() leaves the frame counter running, because
  * media_i2s_measure_fs_millihz() needs it monotonic. So the span's own frame
@@ -327,7 +369,13 @@ static const char *drive_str(void) {
     if (stall_active) {
         return "STALL";
     }
-    return (fill_state == CD_READ_FILLING) ? "read" : "idle";
+    if (fill_state != CD_READ_FILLING) {
+        return "idle";
+    }
+    /* M8: the status line used to read `drive read` for 45 s while every
+     * submit was being refused and nothing could possibly be read.
+     * fill_state is what the policy wants; this is what is happening. */
+    return submit_failing ? "BLOCKED" : "read";
 }
 
 /* Single place the fill state changes, so the duty-cycle accounting cannot
@@ -341,6 +389,9 @@ static void set_fill_state(cd_read_state_t next, uint32_t now) {
         stat_bursts++;
     } else {
         stat_fill_ms += now - fill_since_ms;
+        /* Not trying to read any more, so the stall window closes: the next
+         * burst starts its own. */
+        submit_failing = false;
     }
     fill_state = next;
 }
@@ -350,6 +401,28 @@ static uint32_t fill_ms_total(uint32_t now) {
     return stat_fill_ms +
            ((fill_state == CD_READ_FILLING) ? (now - fill_since_ms) : 0u);
 }
+
+/*
+ * Stop reading, but let the consumer finish what is already buffered.
+ *
+ * The ring may hold 44 s of audio that read perfectly; the disc being gone or
+ * the stack being wedged says nothing about those sectors. Setting
+ * producer_done is exactly the state the end of a span already uses, so
+ * playback drains and stops through one path, with `why` naming the cause.
+ */
+static void producer_give_up(const char *why, uint32_t now) {
+    if (producer_done) {
+        return;
+    }
+    producer_done = true;
+    give_up_reason = why;
+    set_fill_state(CD_READ_IDLE, now);
+    ASYNC_PRINTF("play: %s; playing out the %lu sectors already buffered"
+                 " (%lu s)\n",
+                 why, (unsigned long)cd_ring_level(),
+                 (unsigned long)(cd_ring_level() / CD_SECTORS_PER_SECOND));
+}
+
 
 /* True while a deliberate stall is in force; clears itself when it expires. */
 static bool stalling(uint32_t now) {
@@ -371,7 +444,7 @@ static bool stalling(uint32_t now) {
 
 static void chunk_done(bool ok, uint8_t csw_status, uint32_t residue, void *ctx);
 
-static void submit_next_chunk(void) {
+static void submit_next_chunk(uint32_t now) {
     uint32_t remaining = span_end - lba_next;
     uint32_t pref = (lba_next < isolate_until_lba) ? 1u : chunk_pref;
 
@@ -392,8 +465,17 @@ static void submit_next_chunk(void) {
     size_t cdb_len = cd_cdb_read_cd(cdb, lba_next, n);
 
     if (!disc_submit(cdb, cdb_len, stage, n * CD_SECTOR_BYTES, chunk_done, NULL)) {
-        return; /* slot busy or endpoint contention: retry next loop */
+        /* Normally transient -- slot busy, or EPX in use -- so retry next
+         * loop. The time bound in play_task() is what catches the case where
+         * it is not transient at all. */
+        if (!submit_failing) {
+            submit_failing = true;
+            submit_fail_since_ms = now;
+        }
+        stat_submit_fails++;
+        return;
     }
+    submit_failing = false;
     in_flight_sectors = n;
     in_flight_gen = span_gen;
     stat_cmds++;
@@ -434,6 +516,7 @@ static void chunk_done(bool ok, uint8_t csw_status, uint32_t residue, void *ctx)
     if (ok && residue == 0) {
         (void)accept_sectors(in_flight_sectors);
         sector_attempts = 0;
+        consecutive_bad = 0; /* the run is broken: this is a good sector */
         if (lba_next >= isolate_until_lba) {
             isolate_until_lba = 0;
         }
@@ -450,6 +533,9 @@ static void chunk_done(bool ok, uint8_t csw_status, uint32_t residue, void *ctx)
         uint32_t took = (whole > 0) ? accept_sectors(whole) : 0;
         isolate_until_lba = lba_next + (in_flight_sectors - took);
         sector_attempts = 0;
+        if (took > 0) {
+            consecutive_bad = 0; /* some of it read: not an unbroken run */
+        }
         return;
     }
 
@@ -466,16 +552,38 @@ static void chunk_done(bool ok, uint8_t csw_status, uint32_t residue, void *ctx)
 
     sector_attempts++;
     stat_retries++;
-    if (sector_attempts < CD_READ_MAX_RETRIES) {
-        return; /* the next submit retries the same LBA */
+
+    switch (cd_read_failure_action(sector_attempts, consecutive_bad, bad_max)) {
+        case CD_READ_RETRY:
+            return; /* the next submit retries the same LBA */
+
+        case CD_READ_GIVE_UP:
+            /* `consecutive_bad` sectors lost without a single good one. That
+             * is not a disc being read, so stop reading it -- and keep
+             * whatever is still buffered. */
+            producer_give_up("disc unreadable",
+                             to_ms_since_boot(get_absolute_time()));
+            ASYNC_PRINTF("play: %lu sectors lost in a row from LBA %lu;"
+                         " `badmax` raises the limit\n",
+                         (unsigned long)consecutive_bad,
+                         (unsigned long)(lba_next - consecutive_bad));
+            return;
+
+        case CD_READ_SUBSTITUTE:
+            break;
     }
 
-    printf("play: LBA %lu unreadable after %u attempts; silence substituted\n",
-           (unsigned long)lba_next, (unsigned)CD_READ_MAX_RETRIES);
+    ASYNC_PRINTF("play: LBA %lu unreadable after %u attempts;"
+                 " silence substituted\n",
+                 (unsigned long)lba_next, (unsigned)CD_READ_MAX_RETRIES);
     if (cd_ring_push(silence)) {
         lba_next++;
         stat_sectors_bad++;
         sector_attempts = 0;
+        consecutive_bad++;
+        if (consecutive_bad > stat_bad_run_max) {
+            stat_bad_run_max = consecutive_bad;
+        }
     }
     /* If even the silence did not fit, the ring is full: try again shortly,
      * with sector_attempts left at its limit so this branch repeats. */
@@ -516,9 +624,11 @@ static void report_playback(const char *why) {
            (unsigned long)stat_cmds, (unsigned long long)r.pushed,
            (unsigned long)(per_cmd_tenths / 10u),
            (unsigned long)(per_cmd_tenths % 10u));
-    printf("                %lu retries, %lu short, %lu silenced\n",
+    printf("                %lu retries, %lu short, %lu silenced"
+           " (worst run %lu), %lu submits refused\n",
            (unsigned long)stat_retries, (unsigned long)stat_short_xfers,
-           (unsigned long)stat_sectors_bad);
+           (unsigned long)stat_sectors_bad, (unsigned long)stat_bad_run_max,
+           (unsigned long)stat_submit_fails);
 
     uint32_t filling = fill_ms_total(to_ms_since_boot(get_absolute_time()));
     uint32_t duty = (ms > 0) ? (filling * 100u) / ms : 0u;
@@ -536,6 +646,14 @@ static void report_playback(const char *why) {
     printf("  epx           %lu conflicts, %lu stale avail\n",
            (unsigned long)hcd_rp2040_epx_conflicts,
            (unsigned long)hcd_rp2040_epx_stale_avail);
+    if (hcd_rp2040_epx_conflicts > 0) {
+        /* The endpoint pair is the whole diagnosis and the counter alone is
+         * not: M8 spent a while working out that ep 0x81 was holding EPX
+         * while 0x02 wanted it, which this line would have said outright. */
+        printf("                first conflict: held by ep %02x, wanted by"
+               " ep %02x\n",
+               hcd_rp2040_epx_conflict_holder, hcd_rp2040_epx_conflict_wanted);
+    }
 #endif
     if (r.underruns == 0 && a.starved == 0 && a.late == 0) {
         printf("  no underruns.\n");
@@ -608,8 +726,12 @@ static bool transport_play(uint8_t track) {
     producer_done = false;
     isolate_until_lba = 0;
     sector_attempts = 0;
+    consecutive_bad = 0;
+    give_up_reason = NULL;
+    submit_failing = false;
     in_flight_sectors = 0;
     stat_cmds = stat_sectors_bad = stat_retries = stat_short_xfers = 0;
+    stat_submit_fails = stat_bad_run_max = 0;
     /* IDLE, not FILLING: the first policy call then counts the opening burst
      * like any other, instead of the span starting mid-episode with no
      * start time recorded. */
@@ -826,9 +948,61 @@ static void play_task(void) {
             set_fill_state(want, now);
 
             if (fill_state == CD_READ_FILLING && !disc_busy()) {
-                submit_next_chunk();
+                submit_next_chunk(now);
             }
         }
+    }
+
+    /*
+     * M6 leaves the bus silent four fifths of the time, and a TUR in those
+     * gaps is the only way an ejected disc gets noticed during playback --
+     * polling was switched off wholesale by transport_play() before M8, which
+     * is why nothing detected the eject in the first test. Reading still owns
+     * the bus during a burst.
+     */
+    /*
+     * Only on a change. disc_set_polling(true) resets the poll deadline to
+     * now so that resuming polls promptly, which means calling it every
+     * iteration -- tens of thousands of times a second -- would reset the
+     * deadline faster than POLL_INTERVAL_MS could ever elapse, and TURs would
+     * go out back to back for the whole idle gap. That would fill the silence
+     * M6 exists to create and make its duty-cycle figure a lie.
+     *
+     * disc_polling() is the source of truth rather than a shadow copy here,
+     * so transport_play() and transport_stop() setting it cannot desynchronise
+     * this.
+     */
+    bool want_poll = (fill_state != CD_READ_FILLING);
+    if (want_poll != disc_polling()) {
+        disc_set_polling(want_poll);
+    }
+
+    /* Specifically absent or open, not merely "not ready": BECOMING_READY is
+     * normal for seconds after a spin-up and CHANGED resolves itself, and
+     * giving up on either would be wrong. */
+    cd_media_status_t media = disc_media_status();
+    if (media == CD_MEDIA_ABSENT || media == CD_MEDIA_TRAY_OPEN) {
+        producer_give_up("disc removed", now);
+    }
+
+    /* The stack has refused every command for SUBMIT_STALL_MS while the
+     * policy wanted to read. That is not contention, and retrying has
+     * already been tried tens of thousands of times. */
+    if (fill_state == CD_READ_FILLING && submit_failing &&
+        (uint32_t)(now - submit_fail_since_ms) >= SUBMIT_STALL_MS) {
+#if MEDIA_TINYUSB_EPX_BULK
+        ASYNC_PRINTF("play: no command accepted for %u ms after %lu refusals;"
+                     " epx held by ep %02x, wanted by ep %02x\n",
+                     (unsigned)SUBMIT_STALL_MS,
+                     (unsigned long)stat_submit_fails,
+                     hcd_rp2040_epx_conflict_holder,
+                     hcd_rp2040_epx_conflict_wanted);
+#else
+        ASYNC_PRINTF("play: no command accepted for %u ms after %lu refusals\n",
+                     (unsigned)SUBMIT_STALL_MS,
+                     (unsigned long)stat_submit_fails);
+#endif
+        producer_give_up("usb stack not accepting commands", now);
     }
 
     /* Pre-roll: let the consumer start once there is a cushion, or at once if
@@ -842,14 +1016,23 @@ static void play_task(void) {
                (unsigned long)cd_ring_level());
     }
 
-    /* End of the span: the producer has read it all and the consumer has
-     * played it all. */
-    if (producer_done && state == ST_PLAYING &&
-        played_sectors() >= (span_end - span_start) && cd_ring_level() == 0) {
+    /*
+     * End of the span: nothing more is coming and the ring is empty.
+     *
+     * This used to also require played_sectors() to have reached the span
+     * length, which was redundant -- producer_done plus an empty ring already
+     * means everything that will ever be pushed has been popped -- and became
+     * wrong once the producer could give up early. After a give-up the cursor
+     * never reaches span_end, so that test would never pass and playback
+     * would underrun forever instead of ending.
+     */
+    if (producer_done && state == ST_PLAYING && cd_ring_level() == 0) {
         audio_mode = AUDIO_SILENT;
         __dmb();
-        ASYNC_PRINTF("play: end of audio\n");
-        transport_stop("end of audio");
+        const char *why = give_up_reason ? give_up_reason : "end of audio";
+        ASYNC_PRINTF("play: %s\n",
+                     give_up_reason ? "buffer played out" : "end of audio");
+        transport_stop(why);
         return;
     }
 
@@ -984,13 +1167,16 @@ static void cmd_help(void) {
         "  stats             the full playback report\n"
         "  chunk <n>         sectors per READ CD command (1..%u)\n"
         "  water <lo> <hi>   read-ahead watermarks, %% of the ring (now %u/%u)\n"
+        "  badmax <n>        consecutive unreadable sectors tolerated"
+        " (now %u, 0 = no limit)\n"
         "  stall <seconds>   stop reading, to prove the buffer carries playback\n"
         "  mon               toggle the periodic status line\n"
         "  screen            print what the OLED is showing, as text\n\n",
         (unsigned)CD_PLAYER_RESTART_SECONDS,
         (unsigned)CD_READ_MAX_SECTORS_PER_CMD,
         (unsigned)CD_RING_LOW_WATERMARK_PCT,
-        (unsigned)CD_RING_HIGH_WATERMARK_PCT);
+        (unsigned)CD_RING_HIGH_WATERMARK_PCT,
+        (unsigned)bad_max);
 }
 
 static void skip_spaces(const char **p) {
@@ -1081,6 +1267,24 @@ static void run_line(void) {
             printf("chunk: %lu sectors per command\n", (unsigned long)n);
         } else {
             printf("usage: chunk <1..%u>\n", CD_READ_MAX_SECTORS_PER_CMD);
+        }
+    } else if (word_is(&p, "badmax")) {
+        uint32_t n = 0;
+        if (!next_u32(&p, &n)) {
+            printf("usage: badmax <sectors>   (0 = no limit, default %u)\n",
+                   (unsigned)CD_READ_MAX_CONSECUTIVE_BAD);
+        } else {
+            bad_max = n;
+            if (n == 0) {
+                printf("badmax: no limit; silence is substituted for as long"
+                       " as reads keep failing\n");
+            } else {
+                printf("badmax: give up after %lu consecutive unreadable"
+                       " sectors (%lu.%lu s of silence)\n",
+                       (unsigned long)n,
+                       (unsigned long)(n / CD_SECTORS_PER_SECOND),
+                       (unsigned long)((n * 10u / CD_SECTORS_PER_SECOND) % 10u));
+            }
         }
     } else if (word_is(&p, "stall")) {
         uint32_t secs = 0;

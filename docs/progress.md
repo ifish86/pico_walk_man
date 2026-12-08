@@ -2916,3 +2916,119 @@ tracks what the policy wants, not what the drive is doing; a submit that
 keeps failing should show as something other than reading.
 
 B and C are both in `play.c` and both cheap. A is the milestone.
+
+### The fix: a give-up policy, and a time bound on the spin
+
+Four changes, one of them pure.
+
+**1. `cd_read_failure_action()`, in `cd_read.c` and host-tested.** The policy
+that was missing:
+
+```c
+if (sector_attempts < CD_READ_MAX_RETRIES)                  return CD_READ_RETRY;
+if (max_consecutive_bad && consecutive_bad >= max_consecutive_bad)
+                                                            return CD_READ_GIVE_UP;
+return CD_READ_SUBSTITUTE;
+```
+
+`CD_READ_MAX_CONSECUTIVE_BAD` is 75 -- exactly one second of audio -- and
+`badmax <n>` changes it, 0 meaning no limit. The right value is unknown until
+a damaged disc says how long a real defect runs, so it is measurable rather
+than asserted, like `chunk`, `water` and `stall` before it.
+
+The reason this constant has to exist: **the per-sector policy cannot tell a
+scratch from a missing disc.** Both fail every read, and "retry three times,
+substitute silence, move on" is correct for the first and catastrophic for the
+second -- it would carry a disc that is not there all the way to the lead-out,
+forty minutes of silence. One sector at a time they are identical. What
+separates them is the run length.
+
+**2. Giving up does not stop playback.** The ring may hold 44 s of audio that
+read perfectly, and the disc being gone says nothing about those sectors. So
+`producer_give_up()` sets `producer_done` -- the state the end of a span
+already uses -- and the consumer plays the buffer out and ends through the
+normal path, naming the cause:
+
+```
+play: disc unreadable; playing out the 3324 sectors already buffered (44 s)
+...44 seconds of music...
+play: buffer played out
+--- playback report (disc unreadable) ---
+```
+
+Discarding a buffer that is already paid for would be a worse failure than the
+one being reported, and this is what an anti-skip buffer is *for*.
+
+**3. The submit bound is time, not count.** This is the part that needed
+care. `disc_submit()` refusing is normally transient, and the loop runs tens
+of thousands of times a second -- M8 measured 46,000 refusals a second -- so
+three strikes would be spent in 65 microseconds by ordinary contention and
+substitute silence for sectors that read perfectly. Counts work per sector,
+where attempts are paced by real transfers; on a path that spins they are
+meaningless. So: nothing accepted for 2 s while the policy wants to read means
+the stack is wedged, not busy, and it gives up with the diagnosis attached.
+
+**4. Polling in the idle gaps, so an eject is seen as an eject.**
+`transport_play()` switched polling off wholesale, which is why nothing
+detected the ejected disc -- during playback there was no channel to detect it
+through. M6 leaves the bus silent four fifths of the time, so a TUR in those
+gaps costs nothing and names the cause properly (`disc removed` rather than
+`disc unreadable`). Reading still owns the bus during a burst.
+
+Also: `drive_str()` now reports `BLOCKED` rather than `read` when submits are
+being refused, since the status line spent 45 s claiming the drive was reading
+while nothing could be read; and the report prints the EPX conflict holder and
+wanted endpoints, which is the line that would have given M8's diagnosis
+outright instead of after a hunt.
+
+### A bug introduced and caught in review, not on hardware
+
+The first version of change 4 was one line:
+
+```c
+disc_set_polling(fill_state != CD_READ_FILLING);
+```
+
+in `play_task()`. `disc_set_polling(true)` resets the poll deadline to now, so
+that resuming polls promptly rather than waiting out a stale one -- which
+means calling it every iteration resets the deadline faster than
+`POLL_INTERVAL_MS` can ever elapse. TURs would have gone out back to back for
+the entire idle gap.
+
+That would have filled the twenty seconds of silence M6 exists to create,
+while the duty-cycle counter -- which only measures READ bursts -- carried on
+reporting 19%. A measurement that had stopped being true. Now gated on a
+change, with `disc_polling()` as the source of truth so the two other callers
+cannot desynchronise it.
+
+### Host tests
+
+`cd_read` gains `test_failure_action()`, which sweeps the policy
+exhaustively: every attempt count below the retry limit, the exact
+substitute/give-up boundary, a cap of 0 and a cap of 1, and a monotonicity
+check across every cap from 0 to 8 -- because a policy that oscillated between
+substituting and giving up would be unpredictable on a disc that is marginal
+rather than broken.
+
+| Suite | Checks |
+|---|---|
+| `cd_read` | 673 (was 454) |
+
+Total: **166,170 checks, all passing.** `play.uf2` is 131,072 bytes.
+
+### What hardware has to settle
+
+| Check | Expected |
+|---|---|
+| eject while playing | `disc removed`, ~44 s of music plays out, then `buffer played out` |
+| the report after that | `silenced` small, `worst run` small, a named stop reason |
+| `badmax 0` then eject | silence substituted to the lead-out: the old behaviour, on request |
+| a scratched disc | retries and silenced non-zero, playback continues, `underruns 0` |
+| **duty cycle, unchanged** | **~19% and ~25 s cycles: the idle-gap TURs must not fill the silence** |
+| unplug mid-playback | unchanged from test 3 -- immediate stop, drive gone |
+| after a wedge, replug | `hcd_device_close()` clears EPX, so the drive should work again |
+
+The duty-cycle row is the one that matters most, because it is the one that
+can regress silently. The last row is worth checking because it determines
+whether `hcd_edpt_abort_xfer()` still needs writing: if a replug recovers,
+the wedge is survivable without a reset, which is what M8's criterion asks.

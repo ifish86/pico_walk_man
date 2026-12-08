@@ -60,6 +60,27 @@ _Static_assert(CD_READ_DEFAULT_SECTORS_PER_CMD <= CD_READ_MAX_SECTORS_PER_CMD,
 #define CD_READ_MAX_RETRIES 3
 
 /*
+ * Consecutive sectors that may be substituted before the whole span is
+ * abandoned. 75 sectors is exactly one second of audio.
+ *
+ * This number exists because the per-sector policy above cannot tell the two
+ * failure modes apart. "Retry three times, substitute silence, move on" is
+ * the right answer for a scratch, and it is also what a *missing disc*
+ * produces -- every sector fails, forever, and the player would substitute
+ * silence to the lead-out. Forty minutes of it. The two look identical one
+ * sector at a time; what separates them is the rate.
+ *
+ * So the discriminator is how many sectors have been lost in a row. One here
+ * and there is damage worth playing through. Seventy-five without a single
+ * good one is not a disc you are reading.
+ *
+ * The right value is genuinely unknown until a damaged disc says how long a
+ * real defect runs, which is why it is settable from the console (`badmax`)
+ * rather than asserted here. 0 means never give up.
+ */
+#define CD_READ_MAX_CONSECUTIVE_BAD 75
+
+/*
  * How many sectors to ask for next.
  *
  * The answer is the smallest of: what is left of the track, what the ring can
@@ -87,6 +108,27 @@ uint32_t cd_read_plan_chunk(uint32_t remaining, uint32_t ring_free, uint32_t max
  * Returns false for n == 0, so a caller can use this as its only gate.
  */
 bool cd_read_chunk_worth_issuing(uint32_t n, uint32_t max_chunk, uint32_t remaining);
+
+/*
+ * What to do about a sector that would not read.
+ *
+ * `sector_attempts` counts attempts at the current sector including the one
+ * that just failed; `consecutive_bad` counts sectors already substituted in
+ * an unbroken run, and must be reset by the caller on any successful read.
+ * `max_consecutive_bad` is the run length to tolerate, 0 for no limit.
+ *
+ * Pure arithmetic, so the policy can be swept exhaustively on the host rather
+ * than discovered on a scratched disc.
+ */
+typedef enum {
+    CD_READ_RETRY = 0,  /* try the same LBA again */
+    CD_READ_SUBSTITUTE, /* this sector is lost: push silence and move on */
+    CD_READ_GIVE_UP,    /* too many lost in a row: stop reading this span */
+} cd_read_action_t;
+
+cd_read_action_t cd_read_failure_action(uint32_t sector_attempts,
+                                       uint32_t consecutive_bad,
+                                       uint32_t max_consecutive_bad);
 
 /* Throughput in kB/s (1000 bytes) from a byte count and an elapsed time in
  * milliseconds, computed in integers so no float formatting is needed in

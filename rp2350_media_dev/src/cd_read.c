@@ -15,6 +15,21 @@ uint32_t cd_read_plan_chunk(uint32_t remaining, uint32_t ring_free, uint32_t max
     return n;
 }
 
+cd_read_action_t cd_read_failure_action(uint32_t sector_attempts,
+                                       uint32_t consecutive_bad,
+                                       uint32_t max_consecutive_bad) {
+    if (sector_attempts < CD_READ_MAX_RETRIES) {
+        return CD_READ_RETRY;
+    }
+    /* This sector is lost whatever happens next. The only question left is
+     * whether the span is still worth reading, and the answer is in the run
+     * length rather than in this sector. */
+    if (max_consecutive_bad > 0 && consecutive_bad >= max_consecutive_bad) {
+        return CD_READ_GIVE_UP;
+    }
+    return CD_READ_SUBSTITUTE;
+}
+
 uint32_t cd_read_kbps(uint64_t bytes, uint32_t ms) {
     if (ms == 0) {
         return 0;
