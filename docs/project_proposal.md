@@ -145,7 +145,7 @@ Each milestone ends with a buildable firmware and a short note in `docs/progress
 | M3 | Sector reading (**done**) | Reads a full track into the ring with READ CD. The console reports MB/s, retries, and errors. A host-side tool can compare a dump with a known rip |
 | M4 | I2S output | A 1 kHz sine plays cleanly through the DAC with zero underruns over 10 minutes |
 | M5 | Playback (**done**) | A disc plays from the ring buffer through I2S with no audible glitches. Play, pause, stop, next, previous work from the UART console |
-| M6 | Buffering policy | Watermarks work, and the drive idles while the buffer drains. Gapless transitions between tracks. A short drive stall does not cause an underrun |
+| M6 | Buffering policy (**done**) | Watermarks work, and the drive idles while the buffer drains. Gapless transitions between tracks. A short drive stall does not cause an underrun |
 | M7 | UI | The OLED shows track number, elapsed time, and buffer fill. The console has a `help` command |
 | M8 | Robustness | Survives disc eject, drive unplug and replug, an unreadable sector, and an empty drive without a reset or a hang |
 

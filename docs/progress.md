@@ -2246,14 +2246,86 @@ it to three significant figures.
 A tolerance of 23 s of total read failure is in a different class from a
 Discman's few seconds.
 
-### Still outstanding for M6
+### The report, over a clean six-minute span
+
+```
+--- playback report (on request) ---
+  played        05:56 of audio (26715 sectors)
+  elapsed       357.254 s
+  ring          pushed 29040, drops 0, underruns 0
+  i2s           15753696 frames out (357.250 s), starved 0, late 0
+  drive         1815 commands for 29040 sectors (16.0 per command)
+                0 retries, 0 short, 0 silenced
+  duty cycle    reading 69.0 s of 357.2 s (19%) in 14 bursts
+  watermarks    fill below 50%, stop at 95% of 3499 sectors (1749..3324)
+  epx           1 conflicts, 0 stale avail
+  no underruns.
+```
+
+**16.0 per command is not a rounding.** 1815 x 16 = 29040 exactly: every
+command in six minutes was a full sixteen sectors, no fragments at all. That
+is `cd_read_chunk_worth_issuing()` doing its whole job -- a span that does not
+end inside the window never produces a partial chunk, so the configured chunk
+size now means what it says.
+
+| | M5 | M6 | |
+|---|---|---|---|
+| sectors per command | 1.20 | **16.0** | 13.3x |
+| commands per second | 72.6 | **5.08** | 14.3x fewer |
+| commands for a whole disc | ~180,000 | **13,464** | |
+| duty cycle | 100% | **19%** | |
+
+The predictions from before the run were a 4.3 s burst, 21.0 s idle, 17% duty
+and 13,465 commands for the disc. Measured: 4.93 s burst, 20.6 s idle, 19%
+duty, 13,464 commands by arithmetic. The one that was off is the burst, and in
+the useful direction -- the bursts deliver **990 kB/s, 5.6x real time**, so a
+refill of the whole watermark band takes five seconds.
+
+Two details in the report are worth naming because they look like
+discrepancies and are not:
+
+- **pushed 29040 against played 26715.** The difference, 2325 sectors, is what
+  was still in the ring when the report was taken -- 66% of it, and the next
+  status line said 64%. The producer is supposed to be 2000-odd sectors ahead;
+  that gap *is* the buffer.
+- **357.250 s of I2S against 356.2 s of popped sectors.** The 1.03 s of
+  difference is the preroll: `transport_play()` captures the frame count, then
+  150 sectors are buffered while core 1 clocks out explicit silence. It is not
+  an underrun and is not counted as one, which is exactly why pause and preroll
+  write silence and return true rather than failing the callback.
+
+Across the run: 29,040 sectors, 68.3 MB, **zero retries, zero short
+transfers, zero silenced sectors, zero underruns.** The one `epx` conflict is
+the known `msc_host.c` race from M3, once per insertion, unchanged.
+
+### The track boundary, incidentally
+
+The span was started at track 2 and the status line at the end of the run read
+`track 3 01:24/05:38`. Checking it: 18837 + 26715 = 45552, which is 6285
+sectors past track 3's start at 39267 -- 83.8 s, or 01:24. **The run crossed
+the track 2 -> 3 boundary** with `underruns 0/0/0`.
+
+Worth being precise about what that does and does not prove. Whether one of
+the fourteen refill bursts happened to straddle the boundary is not knowable
+from this output, and it does not matter: `cd_player_span()` resolved the whole
+thing to one contiguous LBA range before the first read was issued, so the
+producer has no boundary logic to get wrong. There is no code path that cares.
+The gapless transitions are a property of the span abstraction, not of
+anything that runs at the boundary.
+
+### M6 acceptance
 
 | Check | State |
 |---|---|
-| `play` then watch | **met** -- ~20 s idle, ~5 s read, repeating |
-| `stall 30` | **met** -- 0 underruns, 9.4 s margin |
-| `stall 60` | **met** -- underran at the predicted second, recovered clean |
-| sustained listen | **met** for the unstalled stretches |
-| the report | not yet -- `stats` after a clean span gives sectors/command and duty |
-| `water 20 90` | not yet |
-| a track boundary | not yet -- the run stayed inside track 1 |
+| `play` then watch | **met** -- 20.6 s idle, 4.93 s read, repeating |
+| the report | **met** -- 16.0 sectors per command, 19% duty cycle |
+| sustained listen | **met** -- 5:56, `underruns 0/0/0`, no change in sound |
+| `stall 30` | **met** -- 0 underruns, 9.4 s margin left |
+| `stall 60` | **met** -- underran at the predicted second, recovered in 1.16 s |
+| a track boundary | **met** -- track 2 -> 3, 0 underruns |
+| `water 20 90` | not run -- a tuning sweep, not an acceptance criterion |
+
+M6 is met. `water 20 90` is left as a demonstration of the tradeoff rather
+than a requirement: a 20/90 band is 2449 sectors, so about 33 s of drain and a
+7 s burst, at the cost of dropping the steady-state safety margin from 23 s to
+9 s. The console can show that whenever it is interesting.
