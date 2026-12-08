@@ -1640,6 +1640,63 @@ M5 was built against this partial result rather than after it: the ten-minute
 run needs no attention while it happens, and nothing in M5 changes the I2S
 driver.
 
+### M4 acceptance: waived, because playback overtook it
+
+`run 600` was never run. It has been superseded: **an entire CD played
+through, start to finish, with no issue** -- about 48 minutes of continuous
+real audio. The ten-minute tone criterion is subsumed by that in every
+dimension it was meant to test, and then some:
+
+| `run 600` would have tested | The full-disc play tested |
+|---|---|
+| 10 minutes | ~48 minutes |
+| one core, no USB, no PSRAM writes | both cores, USB bulk in flight, core 0 writing the PSRAM core 1 reads |
+| a generated tone from flash | real sectors across the XIP cache boundary |
+| `starved 0`, `late 0` | the same counters, under all of the above |
+
+The tone test is the *easier* test. It was written first because it had to be
+-- there was nothing else to play -- but a soak that holds up under
+concurrent USB traffic and cross-core PSRAM traffic is strictly stronger
+evidence about the I2S driver than one that runs with the rest of the system
+idle. Re-running the weaker test to tick a box would be ceremony.
+
+So M4 is marked met on the strength of the playback evidence, with the substitution
+recorded here rather than silently.
+
+What that does **not** cover, honestly:
+
+- **`fs` twice.** A measurement, not a soak -- it reads the PIO's actual frame
+  rate back and compares it with the computed 44,097.2 Hz. Thirty seconds of
+  work, worth doing sometime, proves nothing the playback does not already
+  imply. (The M6 underrun counter stepping by exactly 150 per 2 s status line
+  is an independent confirmation of the same figure, arrived at by accident.)
+- **`silence` / `on`.** Their purpose was to show the DMA keeps clocking with
+  no data to play. Pause now demonstrates that on real hardware with real
+  audio, and the M6 underrun episode demonstrated it for 21 seconds straight
+  with `late 0`. Obsolete.
+- **L/R channel ordering.** See below -- this one is a real gap, and neither
+  test would have caught it.
+
+### Open question: nothing has ever proved L/R ordering
+
+Both channels work; music out of both speakers establishes that. But **no test
+in the project distinguishes correct stereo from swapped stereo.** A 1 kHz
+tone is identical in both channels, so `run 600` could not have caught a swap
+either, and swapped channels on music are inaudible to anyone not listening
+for them with known material.
+
+The ways to settle it, cheapest first:
+
+1. Read the PIO program against the PCM5102A's timing: in I2S the left sample
+   is the one *after* LRCLK falls, and there is a one-bit delay. A desk check
+   of `i2s.pio` and the word order in `cd_audio_pcm_to_i2s()` costs nothing.
+2. Play a track with known hard-panned content, or add a console command that
+   mutes one channel.
+
+Logged rather than fixed: it is a correctness bug if present, but it is not in
+M6's scope and it is not what M7 is about either. Worth doing before M8 closes
+the project out.
+
 ## M5 -- playback
 
 Status: **built, not yet run on hardware.**
