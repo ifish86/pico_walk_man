@@ -2652,3 +2652,81 @@ that it is free rests on two numbers -- one 2.9 ms page per main-loop
 iteration, about 6 ms of I2C per second in steady state -- neither of which
 has been measured on hardware. A `stats` after a few minutes of playback with
 the panel running either confirms it or sends the panel onto DMA.
+
+### The measurement: the display is free
+
+```
+--- playback report (on request) ---
+  played        02:08 of audio (9635 sectors)
+  elapsed       129.411 s
+  ring          pushed 11744, drops 0, underruns 0
+  i2s           5706540 frames out (129.408 s), starved 0, late 0
+  drive         734 commands for 11744 sectors (16.0 per command)
+                0 retries, 0 short, 0 silenced
+  duty cycle    reading 28.4 s of 129.4 s (22%) in 5 bursts
+  no underruns.
+```
+
+`no underruns.` with the panel updating five times a second. `starved 0`,
+`late 0`, `drops 0`. And 734 x 16 = 11744 exactly, so M6's fragment rule is
+untouched: every command still a full chunk.
+
+**The duty cycle needs reading carefully, because the obvious reading is
+wrong.** It went from 19% in M6 to 22% here, which looks like the display
+costing three points of the drive's time. It is not. The opening burst fills
+the ring from empty to the 95% watermark -- 3324 sectors, 8.0 seconds -- and
+that is a fixed cost paid once per `play`, amortised over however long the run
+lasts. This run was 129 s, M6's was 357 s:
+
+| | M6, no display | M7, display on |
+|---|---|---|
+| sectors per command | 16.0 | **16.0** |
+| burst throughput | 990 kB/s (5.61x) | 973 kB/s (5.51x) |
+| cycle period | 25.5 s | 25.9 s |
+| opening fill | 7.9 s = 2.2% of the run | 8.0 s = **6.2% of the run** |
+| reported duty cycle | 19% | 22% |
+| **steady-state duty, opening burst excluded** | **17.5%** | **16.8%** |
+
+Steady-state duty is *lower* with the display running than without it, by
+seven tenths of a point -- which is to say the difference is noise and the
+display costs nothing measurable. The 19% to 22% gap is almost entirely the
+preroll appearing in a run less than half as long.
+
+Burst throughput is down 1.8%, which is the only figure that moves at all and
+is within the spread of two runs on different parts of a disc. The cycle
+period is unchanged at 25.5 vs 25.9 s.
+
+The preroll silence shows up again, consistently: 5706540 I2S frames against
+9635 x 588 = 5665380 popped, a difference of 0.93 s, against M6's 1.03 s.
+
+So the argument the design rested on holds, measured rather than asserted: one
+2.9 ms page per main-loop iteration, with the expensive half of the display
+spread across iterations and the mask derived so that an unchanged screen
+sends nothing, is invisible to a core that is also servicing USB and filling
+the ring. The panel does not need to go onto DMA.
+
+### M7 acceptance: met
+
+| Check | State |
+|---|---|
+| OLED shows track number | **met** |
+| OLED shows elapsed time | **met** |
+| OLED shows buffer fill | **met** |
+| console has `help` | **met** (since M3) |
+| panel configured and legible | **met** |
+| `underruns 0/0/0` with the panel running | **met** -- and duty cycle unchanged |
+| console echo no longer splits the status line | **met** |
+
+Three things built in M7 are still unverified, all of them about the display
+being absent rather than present:
+
+- `screen` matching the panel side by side. The layout is confirmed by the
+  host tests and the panel is confirmed legible; comparing the two would
+  confirm the phase mapping, which is the one part of the chain only hardware
+  can check.
+- booting with J9 empty.
+- pulling J9 out mid-playback, which should give up on the panel after eight
+  consecutive I2C failures and leave audio running.
+
+The last two are unplug tests, so they belong with M8's drive-unplug work
+rather than being done twice.
