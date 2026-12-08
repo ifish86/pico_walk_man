@@ -2613,3 +2613,42 @@ to the core that services USB, and the whole claim of this milestone is that
 it is free: if `stats` after a few minutes with the panel running shows
 anything other than `no underruns.`, the one-page-per-iteration policy is not
 enough and the next step is to move the panel onto DMA.
+
+### First hardware result: the panel works
+
+Reported from the board: the display is working. That settles the parts of M7
+that could only fail visibly, and they are the ones that were most likely to:
+
+- the **128x32 register values** are right. `0xA8 0x1F` and `0xDA 0x02` were
+  the single biggest risk in this milestone, because the 64-row values produce
+  a picture rather than nothing -- a doubled, interlaced image that reads as a
+  layout bug. A legible screen means the panel is configured for the panel
+  that is actually fitted.
+- the **memory layout** is right. `data[page * 128 + x]`, bit `y & 7`, with
+  horizontal addressing: get this wrong and the screen is sliced into
+  eight-row bands. Asserted in `test_layout_is_page_major()`, now confirmed
+  against real hardware.
+- the **address probe** found the panel, so I2C1 at 400 kHz works with the
+  module's own pull-ups on J9.
+- the **dirty-page policy** delivers a readable, updating screen. If `force`
+  had been missing the panel would have stayed blank forever; if the mask were
+  still being maintained in the write path it would work but cost 11.5 ms a
+  refresh, which is not visible by looking at it.
+
+What is still outstanding is the measurement, not the appearance:
+
+| Check | State |
+|---|---|
+| panel configured and legible | **met** |
+| `screen` matches the panel | not yet |
+| elapsed time, track, bar all correct | partly -- "seems to work" |
+| `underruns 0/0/0` with the panel running | **not yet, and this is the one that matters** |
+| J9 empty -> runs without a display | not yet |
+| pull J9 mid-playback -> audio continues | not yet |
+
+The underrun check is the whole claim of the milestone. The display adds I2C
+traffic to the core that services USB and feeds the ring, and the argument
+that it is free rests on two numbers -- one 2.9 ms page per main-loop
+iteration, about 6 ms of I2C per second in steady state -- neither of which
+has been measured on hardware. A `stats` after a few minutes of playback with
+the panel running either confirms it or sends the panel onto DMA.
