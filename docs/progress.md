@@ -2801,3 +2801,118 @@ silence-substitution paths have reported `0 retries, 0 short, 0 silenced`
 across roughly 60,000 sectors of real playback. That is good news about the
 drive and no news at all about that code. A deliberately marked disc is the
 only honest way to exercise it.
+
+### Tests 2 and 3 pass: eject and unplug both recover
+
+```
+disc: sense 02/3a/02  NOT READY -> tray open
+disc: removed (tray open)
+disc: cached TOC discarded
+usb: device detached at address 1
+usb: drive gone; waiting for another
+usb: drive responding at address 1
+disc: sense 00/00/00  NO SENSE -> ready
+disc: present and ready
+```
+
+Eject while stopped is detected through sense 02/3a/02 and invalidates the
+cached TOC. Unplug clears `drive_daddr` from `tuh_umount_cb()` -- which is the
+callback the old comment said would never fire -- and replug is found by the
+poll at the same address, reads a fresh TOC, and plays. Media change is
+detected separately through UNIT ATTENTION 06/28/00, and the four
+`disc: spinning up...` lines show the 2 s rate limit working.
+
+Two of M8's four requirements, confirmed rather than reasoned about.
+
+### Test 4 fails, and it is the real thing: a timed-out transfer wedges EPX
+
+Ejecting the disc mid-playback does not exercise the silence-substitution
+path. It exposes something considerably worse.
+
+```
+disc: application command timed out after 5000 ms; abandoning it
+play: chunk of 16 at LBA 2464 failed (CSW 255); isolating
+playing: track 1 00:13/04:11  ring 42%  drive read  underruns 0/0/0
+...
+playing: track 1 00:32/04:11  ring 0%  drive read  underruns 2264/2264/0
+
+--- playback report (stop command) ---
+  ring          pushed 2464, drops 0, underruns 2345
+  drive         155 commands for 2464 sectors (15.8 per command)
+                1 retries, 0 short, 0 silenced
+  duty cycle    reading 65.1 s of 65.1 s (100%) in 1 bursts
+  epx           2066606 conflicts, 0 stale avail
+  UNDERRUNS: 2345 ring, 2345 starved, 0 late.
+```
+
+**`epx 2066606 conflicts`.** The vendored HCD's contention counter, which
+`external/tinyusb_epx/README.md` says "should always read zero", read two
+million -- about 46,000 refusals a second for the 45 seconds the wedge lasted.
+It is the counter that identifies the whole failure, and the reason it exists
+is that the M3 patch made EPX a shared resource.
+
+The chain:
+
+1. The disc leaves mid-read, so the drive never completes the bulk IN data
+   phase of a READ CD.
+2. `disc.c`'s 5 s timeout fires. It clears `in_flight`, calls the app
+   callback with a 255 sentinel, and prints "abandoning it".
+3. **But the transfer is still live on EPX, and on this port it cannot be
+   cancelled.** `hcd_edpt_abort_xfer()` in `hcd_rp2040_epx.c` is
+   `// TODO not implemented yet`, returning false -- a stub we inherited from
+   upstream and never touched, because nothing had ever needed it.
+4. EPX is one shared register set across control and every bulk endpoint. It
+   is now permanently occupied by a transfer that will never complete, so
+   *every* subsequent transfer is refused. The drive cannot be commanded
+   again, by anyone, until reset.
+5. `chunk_done(ok=false, 255)` takes the `in_flight_sectors > 1` branch:
+   isolate, `stat_retries++`. That single increment is the `1 retries`.
+6. The next `submit_next_chunk()` drops to one sector, decides it is worth
+   issuing, and `disc_submit()` fails on EPX contention -- so it **returns
+   early without touching `sector_attempts`**.
+7. `sector_attempts` therefore never reaches `CD_READ_MAX_RETRIES`, the
+   silence substitution never runs, and the producer spins.
+
+So M8's acceptance -- "without a reset or a hang" -- fails here. It is a hang
+that keeps printing.
+
+Everything else in the report is consistent with that reading, which is what
+makes it trustworthy:
+
+- 154 commands x 16 = 2464 sectors delivered, and `stat_cmds` is 155. The one
+  failed command is exactly the gap between 15.8 and 16.0 per command.
+- the ring drained 46% to 0% in about 20 s, which at 46.65 s for a full ring
+  is the usual real-time drain.
+- 2345 underruns x 588 frames = 31.3 s of inserted silence; elapsed 65.1 s
+  minus 32.85 s of audio played minus the 0.93 s preroll leaves 31.3 s.
+- `late 0` throughout. Once again the I2S path kept exact time with nothing
+  to play.
+
+### Three defects, separable
+
+**A. A timed-out transfer is never cancelled, and on this port cannot be.**
+The severe one, and not specific to a disc eject: *any* command timeout from
+any cause wedges the USB path until reset. The fix is to implement
+`hcd_edpt_abort_xfer()` -- `USB_SIE_CTRL_STOP_TRANS_BITS` exists for exactly
+this and is self-clearing -- then clear the endpoint's buffer control and
+`active` flag and hand EPX back, and have `disc.c` call
+`tuh_edpt_abort_xfer()` from its timeout path.
+
+Worth noting what this does *not* require: the file is
+`external/tinyusb_epx/hcd_rp2040_epx.c`, which this project already vendors
+and already maintains. The decision recorded above not to vendor a third file
+is unaffected -- the work lands in a file that is already ours.
+
+**B. `submit_next_chunk()`'s failure path is unbounded and bypasses the retry
+counter.** The silence substitution is only reachable through `chunk_done`,
+so only a command that was actually *issued* can ever be retried or given up
+on. A command that cannot be issued is invisible to the retry policy. Even
+with a working abort, a drive that refuses commands would spin rather than
+degrade. This needs its own bound and its own path to silence.
+
+**C. The status line lies while this happens.** `drive read` and
+`duty cycle 100% in 1 bursts` while nothing can be read at all. `fill_state`
+tracks what the policy wants, not what the drive is doing; a submit that
+keeps failing should show as something other than reading.
+
+B and C are both in `play.c` and both cheap. A is the milestone.
