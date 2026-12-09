@@ -22,3 +22,25 @@ linux_rips/
 *.wav
 *.flac
 *:Zone.Identifier
+
+# Generated PIO headers, when a build is configured in-tree rather than under
+# build/.
+*.pio.h
+
+# picotool / debugger artefacts that land next to the sources
+*.uf2
+*.elf
+*.elf.map
+*.bin
+*.hex
+*.dis
+openocd.log
+
+# Host test object files and coverage noise
+*.o
+*.gcda
+*.gcno
+*.gcov
+
+# CMake user presets are personal: they usually carry absolute paths.
+CMakeUserPresets.json
