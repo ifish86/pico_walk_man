@@ -3703,3 +3703,101 @@ With a disc loaded and playback stopped: `cdtext`.
 The third outcome is the one that would end the feature rather than redirect
 it, and it is worth knowing which of the three applies before any parsing code
 exists.
+
+## CD-Text: the disc has it, and the probe was wrong
+
+`cd-info` on the same disc in the same ASUS SBC-06D2X-U, with LSNs matching
+our TOC exactly (0, 18837, 39267 ... 215435):
+
+```
+Language 0 'English':
+CD-TEXT for Disc:
+        TITLE: Reise, Reise
+        PERFORMER: RAMMSTEIN
+CD-TEXT for Track  1:
+        TITLE: Reise, Reise
+...
+CD-TEXT for Track 11:
+        TITLE: Amour
+```
+
+So the data is there, the drive can read it, and the three-way question the
+probe was built to answer has a fourth answer: **our command was wrong.**
+
+### The answer was in the repository, written during M1
+
+`disc.c`, four lines above the TOC reader:
+
+```c
+/* READ TOC is a two-step read: the 4-byte header carries the length of the
+ * whole response, so ask for the header first rather than guessing a size.
+ * Requesting more than the drive wants to send makes some drives stall the
+ * data phase instead of short-transferring it. */
+```
+
+The probe asked for a flat 2048 bytes. This drive stalled the data phase,
+nothing completed, the 5 s timeout fired, and the abandoned transfer left EPX
+wedged. Every symptom in the log follows from that one line having been
+ignored, on the same command family, on the same drive, with the warning
+already in the file -- and the write-up even restated the two-step rule as
+something "a real implementation must do", while shipping a probe that did
+not.
+
+The probe is now two steps: ask for `CD_TOC_HEADER_BYTES`, take the
+big-endian length, ask for exactly `len + 2`. Chaining the second command
+from the first's completion is explicitly supported -- disc.c clears the
+command slot before calling out, with a comment saying why.
+
+### The wedge happened from the console, and nothing was watching
+
+This is the more serious finding. The submit watchdog lives in `play.c` and
+only runs during playback, so a command issued from the console wedged the
+controller with no recovery path at all. The restart worked perfectly in M8
+and would never have fired here.
+
+The signal belongs in disc.c, where every command goes through one function:
+
+```c
+static bool wedge_suspect;   /* a command was abandoned; EPX may still hold it */
+```
+
+Set when a command is abandoned on a timeout, cleared whenever anything
+completes, and `scsi_issue()` asks for a restart when a submit is refused
+while it is set.
+
+The two halves are each insufficient and together conclusive. A timeout alone
+is not enough, because the data can still arrive at 5.1 s and complete
+normally -- the late completion clears the suspicion, which is the case the
+flag exists to avoid acting on. A refused submit alone is not enough either;
+that is ordinary contention, 38,000 times a second during a read burst. But
+*abandoned a command, then the stack would not take another* admits no benign
+reading.
+
+That it is not a guess matters: `hcd_edpt_abort_xfer()` is a stub, so
+abandoning a command cancels our bookkeeping and nothing else. The transfer
+is still live on the shared register set by construction.
+
+`play.c`'s watchdog stays, because it answers a different question -- whether
+to give up on this *span* and play out the buffer -- which only arises during
+playback. disc.c now owns the controller's health, which is where it belongs.
+
+### Also confirmed in the same log
+
+The pre-roll guard works. A `play` against the inherited wedge reported
+`nothing buffered to play out`, `played 00:00`, and **`no underruns`** where
+two of three attempts previously invented one.
+
+And the restart closed the loop unaided, which it had not been seen to do
+before:
+
+```
+usb: restarting the host stack (bulk endpoint wedged)
+usb: device detached at address 1
+usb: device attached at address 1
+usb: drive responding at address 1
+disc: present and ready
+--- disc: 11 tracks ---
+```
+
+Detach, attach, enumerate, TOC, and `play 1` worked. No human action at any
+point.

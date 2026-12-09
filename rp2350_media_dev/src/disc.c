@@ -181,6 +181,26 @@ static uint8_t sense_buf[SENSE_BUF_BYTES];
 
 static bool scsi_complete_cb(uint8_t daddr, tuh_msc_complete_data_t const *cb_data);
 
+/*
+ * Set when a command was abandoned on a timeout, cleared when any command
+ * completes.
+ *
+ * It means "EPX may still be holding a transfer nobody will finish". That is
+ * not a guess: hcd_edpt_abort_xfer() is a stub, so abandoning a command
+ * cancels our bookkeeping and nothing else, and the transfer stays active on
+ * the shared register set. But a timeout alone must not trigger recovery,
+ * because the data can still arrive at 5.1 s and complete normally -- which
+ * is why this is only a suspicion, confirmed by the next submit being
+ * refused. Abandoned a command, and then the stack would not take another:
+ * together those are conclusive, and either alone is not.
+ *
+ * This lives here rather than in play.c because every command goes through
+ * this file. play.c's watchdog decides whether to give up on a *span*, which
+ * is a different question and only arises during playback; `cdtext` wedged
+ * the controller from the console with nothing watching at all.
+ */
+static bool wedge_suspect;
+
 static bool scsi_issue(uint8_t daddr, scsi_op_t op, const uint8_t *cdb, size_t cdb_len,
                        void *data, uint32_t data_bytes) {
     msc_cbw_t cbw;
@@ -202,6 +222,10 @@ static bool scsi_issue(uint8_t daddr, scsi_op_t op, const uint8_t *cdb, size_t c
     memcpy(cbw.command, cdb, cdb_len);
 
     if (!tuh_msc_scsi_command(daddr, &cbw, data, scsi_complete_cb, (uintptr_t)op)) {
+        if (wedge_suspect) {
+            disc_request_restart("a command was abandoned and the stack"
+                                 " refused the next one");
+        }
         return false;
     }
     in_flight = op;
@@ -438,6 +462,10 @@ static void handle_event(const disc_event_t *ev) {
         case EV_SCSI_DONE: {
             scsi_op_t op = (scsi_op_t)ev->op;
             in_flight = OP_NONE;
+            /* Something completed, so the endpoint is working. Includes a
+             * late arrival after a timeout, which is the case the suspicion
+             * exists to avoid acting on. */
+            wedge_suspect = false;
 
             if (op == OP_APP) {
                 /* Clear the slot before calling out, so the callback may
@@ -473,6 +501,7 @@ static void poll_tick(void) {
         if ((uint32_t)(now - in_flight_since_ms) >= SCSI_TIMEOUT_MS) {
             printf("disc: %s timed out after %u ms; abandoning it\n",
                    op_name(in_flight), (unsigned)SCSI_TIMEOUT_MS);
+            wedge_suspect = true;
             if (in_flight == OP_APP) {
                 disc_done_fn fn = app_done;
                 void *ctx = app_ctx;
@@ -543,6 +572,7 @@ uint32_t disc_restarts(void) { return restart_count; }
 static void do_restart(void) {
     restart_pending = false;
     restart_count++;
+    wedge_suspect = false;
     printf("usb: restarting the host stack (%s)\n",
            restart_why ? restart_why : "requested");
     restart_why = NULL;

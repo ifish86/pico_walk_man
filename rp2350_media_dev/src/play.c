@@ -1234,27 +1234,32 @@ static void cmd_status(void) {
  * the drive costs 28 sectors of headroom out of 1749.
  */
 /*
- * CD-Text probe: READ TOC/PMA/ATIP with format 5, hexdumped.
+ * CD-Text probe: READ TOC/PMA/ATIP with format 5.
  *
  * Deliberately not a parser. Not every disc carries CD-Text, so the first
  * question is whether this one does, and that is one command rather than the
  * pack reassembly, CRC checking and multi-block string handling a real
- * implementation needs. If the answer here is "0 packs", none of that work
- * would have had anything to run on.
+ * implementation needs.
  *
  * The reply is a 4-byte header -- a big-endian length, then two reserved
  * bytes -- followed by an integral number of 18-byte packs (MMC-3 Annex J).
  * The length field excludes its own two bytes, so the payload is len - 2.
  *
- * A real implementation must read this in two steps: ask for 4 bytes, take
- * the length, then ask for exactly that. The spec allows up to 3640 packs =
- * 65,520 bytes, which is inside the 65,535-byte ceiling by 15 bytes, and
- * msc_host.c truncates a larger request silently (see cd_read.h). A probe can
- * cheat with a fixed allocation because a disc with more than 2 kB of
- * CD-Text would still answer the question being asked.
+ * TWO STEPS, NOT ONE, and this is not a nicety. The first version of this
+ * probe asked for a flat 2048 bytes, and disc.c had the answer written in it
+ * since M1, four lines above the TOC reader:
+ *
+ *   "Requesting more than the drive wants to send makes some drives stall the
+ *    data phase instead of short-transferring it."
+ *
+ * Which is exactly what happened: the ASUS SBC-06D2X-U stalled, nothing
+ * completed, the 5 s timeout fired, and the abandoned transfer left EPX
+ * wedged -- from the console, with no playback running to notice. The disc
+ * turned out to have full CD-Text all along. So: ask for the 4-byte header,
+ * take the length, then ask for exactly that many bytes.
  */
-#define CDTEXT_PROBE_BYTES 2048u
-static uint8_t cdtext_buf[CDTEXT_PROBE_BYTES];
+#define CDTEXT_MAX_BYTES 2048u
+static uint8_t cdtext_buf[CDTEXT_MAX_BYTES];
 
 static const char *cdtext_pack_name(uint8_t id1) {
     switch (id1) {
@@ -1275,35 +1280,33 @@ static const char *cdtext_pack_name(uint8_t id1) {
     }
 }
 
-static void cdtext_done(bool ok, uint8_t csw, uint32_t residue, void *ctx) {
-    (void)ctx;
+/* `want` is passed through as the callback's ctx, so the completion knows what
+ * it asked for and can turn the CSW residue into a byte count. */
+static bool cdtext_issue(uint16_t want, disc_done_fn done) {
+    uint8_t cdb[16];
+    size_t n = cd_cdb_read_toc(cdb, CD_TOC_FORMAT_CD_TEXT, 0, want, false);
+    memset(cdtext_buf, 0, want);
+    return disc_submit(cdb, n, cdtext_buf, want, done,
+                       (void *)(uintptr_t)want);
+}
+
+static void cdtext_body_done(bool ok, uint8_t csw, uint32_t residue, void *ctx) {
+    uint32_t want = (uint32_t)(uintptr_t)ctx;
     if (!ok) {
-        printf("cdtext: command failed (CSW %u); this drive or disc may have"
-               " no CD-Text\n", csw);
+        ASYNC_PRINTF("cdtext: the %lu-byte read failed (CSW %u)\n",
+                     (unsigned long)want, csw);
+        return;
+    }
+    uint32_t got = (residue < want) ? (want - residue) : 0u;
+    if (got < 4u + 18u) {
+        ASYNC_PRINTF("cdtext: only %lu bytes came back; no packs\n",
+                     (unsigned long)got);
         return;
     }
 
-    uint32_t got = (residue < CDTEXT_PROBE_BYTES)
-                       ? (CDTEXT_PROBE_BYTES - residue) : 0u;
-    uint32_t len = ((uint32_t)cdtext_buf[0] << 8) | cdtext_buf[1];
-    printf("cdtext: %lu bytes returned, header length %lu\n",
-           (unsigned long)got, (unsigned long)len);
-
-    if (len < 2u || got < 4u) {
-        printf("cdtext: no CD-Text on this disc\n");
-        return;
-    }
-
-    /* The payload cannot exceed what the drive actually sent. */
-    uint32_t payload = len - 2u;
-    if (payload > got - 4u) {
-        payload = got - 4u;
-    }
-    uint32_t packs = payload / 18u;
-    printf("cdtext: %lu packs\n", (unsigned long)packs);
-    if (packs == 0u) {
-        return;
-    }
+    uint32_t packs = (got - 4u) / 18u;
+    ASYNC_PRINTF("cdtext: %lu bytes, %lu packs\n",
+                 (unsigned long)got, (unsigned long)packs);
 
     for (uint32_t i = 0; i < packs; i++) {
         const uint8_t *q = &cdtext_buf[4u + i * 18u];
@@ -1317,10 +1320,47 @@ static void cdtext_done(bool ok, uint8_t csw, uint32_t residue, void *ctx) {
                                               ? (char)ch : '?');
         }
         text[12] = '\0';
-        printf("  %3lu  %02x %-10s trk %2u seq %3u blk %02x  |%s|\n",
-               (unsigned long)i, q[0], cdtext_pack_name(q[0]), q[1], q[2],
-               q[3], text);
+        ASYNC_PRINTF("  %3lu  %02x %-10s trk %2u seq %3u blk %02x  |%s|\n",
+                     (unsigned long)i, q[0], cdtext_pack_name(q[0]), q[1],
+                     q[2], q[3], text);
     }
+}
+
+static void cdtext_header_done(bool ok, uint8_t csw, uint32_t residue, void *ctx) {
+    (void)ctx;
+    (void)residue;
+    if (!ok) {
+        ASYNC_PRINTF("cdtext: header read failed (CSW %u); this drive may not"
+                     " support format 5\n", csw);
+        return;
+    }
+
+    /* Big-endian, and it excludes its own two bytes. */
+    uint32_t len = ((uint32_t)cdtext_buf[0] << 8) | cdtext_buf[1];
+    uint32_t total = len + 2u;
+    if (total <= 4u) {
+        ASYNC_PRINTF("cdtext: header length %lu -- no CD-Text on this disc\n",
+                     (unsigned long)len);
+        return;
+    }
+    if (total > CDTEXT_MAX_BYTES) {
+        /* The spec allows 3640 packs = 65,520 bytes, fifteen short of the
+         * 65,535-byte ceiling above which msc_host.c truncates silently.
+         * The probe only needs enough to answer the question. */
+        ASYNC_PRINTF("cdtext: %lu bytes available, reading the first %lu\n",
+                     (unsigned long)total, (unsigned long)CDTEXT_MAX_BYTES);
+        total = CDTEXT_MAX_BYTES;
+    }
+
+    /* Chaining from the callback is supported: disc.c clears the command slot
+     * before calling out, precisely so a caller can do this. */
+    if (!cdtext_issue((uint16_t)total, cdtext_body_done)) {
+        ASYNC_PRINTF("cdtext: could not issue the %lu-byte read\n",
+                     (unsigned long)total);
+        return;
+    }
+    ASYNC_PRINTF("cdtext: %lu bytes of CD-Text; reading\n",
+                 (unsigned long)total);
 }
 
 static void cmd_cdtext(void) {
@@ -1332,16 +1372,11 @@ static void cmd_cdtext(void) {
         printf("cdtext: no drive\n");
         return;
     }
-    uint8_t cdb[16];
-    size_t n = cd_cdb_read_toc(cdb, CD_TOC_FORMAT_CD_TEXT, 0,
-                               (uint16_t)CDTEXT_PROBE_BYTES, false);
-    memset(cdtext_buf, 0, sizeof(cdtext_buf));
-    if (!disc_submit(cdb, n, cdtext_buf, CDTEXT_PROBE_BYTES,
-                     cdtext_done, NULL)) {
+    if (!cdtext_issue(CD_TOC_HEADER_BYTES, cdtext_header_done)) {
         printf("cdtext: drive busy, try again\n");
         return;
     }
-    printf("cdtext: reading the lead-in...\n");
+    printf("cdtext: reading the lead-in header...\n");
 }
 
 static void cmd_screen(void) {
