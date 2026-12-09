@@ -147,7 +147,7 @@ Each milestone ends with a buildable firmware and a short note in `docs/progress
 | M5 | Playback (**done**) | A disc plays from the ring buffer through I2S with no audible glitches. Play, pause, stop, next, previous work from the UART console |
 | M6 | Buffering policy (**done**) | Watermarks work, and the drive idles while the buffer drains. Gapless transitions between tracks. A short drive stall does not cause an underrun |
 | M7 | UI (**done**) | The OLED shows track number, elapsed time, and buffer fill. The console has a `help` command |
-| M8 | Robustness | Survives disc eject, drive unplug and replug, an unreadable sector, and an empty drive without a reset or a hang |
+| M8 | Robustness (**done**, one criterion waived) | Survives disc eject, drive unplug and replug, an unreadable sector, and an empty drive without a reset or a hang. Eject (both an idle gap and mid-read), unplug/replug, an empty drive and a wedged host controller are all met and recover without a reset. The unreadable sector is **not met**: it needs a deliberately damaged disc, and was waived by decision on 2026-12-08. The policy it would exercise is host-tested exhaustively. See `docs/progress.md` |
 
 ### Stretch goals
 

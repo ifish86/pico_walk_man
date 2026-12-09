@@ -3600,3 +3600,54 @@ reasonable because nothing had yet made the cost visible.
 | an unreadable sector | **not met** -- needs a damaged disc |
 
 One criterion left, and it needs a disc nobody minds losing.
+
+## M8 acceptance
+
+> Survives disc eject, drive unplug and replug, an unreadable sector, and an
+> empty drive without a reset or a hang
+
+| Requirement | Verdict | Evidence |
+|---|---|---|
+| disc eject, idle gap | met | TUR finds the tray open, 37 s plays out, `disc removed`, 0 underruns |
+| disc eject, mid-read | met | 5 s timeout, 84,968 refused submits, watchdog at 2 s, play-out, named stop |
+| drive unplug | met | producer gives up, the buffer plays out, `drive gone` |
+| replug | met | re-enumerates at the same address, fresh TOC, plays |
+| wedged controller | met | restarts the host stack from our own code; drive returns unaided, `epx 0 conflicts` |
+| empty drive | met | `NO DISC`, and `play` refuses with a reason |
+| an unreadable sector | **not met** | needs a deliberately damaged disc |
+| no reset, no hang | met | nothing in M8 required a power cycle once the fixes were in |
+
+**Waived by decision, 2026-12-08.** The unreadable-sector criterion is the
+only one outstanding and it cannot be met without physically ruining a disc.
+What stands in for it is weaker and worth naming as such: the policy it would
+exercise -- `cd_read_failure_action()` -- is swept exhaustively on the host,
+every attempt count below the retry limit, the substitute/give-up boundary,
+caps of 0 and 1, and monotonicity across every cap from 0 to 8. That proves
+the decision table, not the drive's behaviour on a real defect. The number
+most likely to be wrong is `CD_READ_MAX_CONSECUTIVE_BAD`, which is why it is
+`badmax` on the console rather than a constant.
+
+### What M8 changed, in one view
+
+Four defects, all found by hardware and none by inspection:
+
+| Defect | Fix |
+|---|---|
+| a lost disc spun forever substituting silence | `cd_read_failure_action()` and a run-length limit |
+| a wedged endpoint refused submits 38,000 times a second | a **time**-bounded watchdog, because a count bound dies in 79 us |
+| the position readout blanked during a play-out | the span owns a copy of the TOC |
+| a span that got nothing reported an underrun | pre-roll will not start on an empty ring |
+
+And two behaviours that are now uniform rather than three special cases: every
+way of losing the disc or the drive stops the *producer* and lets the consumer
+finish, and every one of them names its cause in the report.
+
+The one thing M8 did not need: `hcd_edpt_abort_xfer()`. It is still the
+upstream stub. The wedge is recoverable without it, so the vendored HCD stays
+as thin as it was.
+
+## Milestones are complete
+
+M0 through M8 are done, two with a criterion waived (M4 superseded by a harder
+soak, M8 short of a damaged disc). What follows is the stretch list from
+section 8 of the proposal, starting with CD-Text.
