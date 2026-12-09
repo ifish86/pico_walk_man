@@ -3905,3 +3905,81 @@ The strings are kept in `disc_text` for the display. 128 px at 5x7 gives 21
 characters, and the longest title here is `Stein um Stein` at 14 -- so most of
 this disc fits without scrolling, which was not obvious before there was a
 real disc to measure.
+
+## CD-Text on hardware, and then on the display
+
+The decode matched `cd-info` byte for byte -- every title, the performer, the
+language, the character set -- read from the raw packs on the board against a
+reference produced independently on a PC. That is the strongest form the
+project's "pure logic, host-tested" rule can take: the same bytes, two
+decoders, one answer.
+
+So the probe became a feature.
+
+### Reading moved into disc.c, where the TOC is read
+
+CD-Text is disc metadata that lives in the lead-in, read once per disc and
+invalidated with the TOC, which is precisely the TOC's own lifecycle. So it is
+now two more ops in disc.c's state machine -- `OP_CDTEXT_HEADER` and
+`OP_CDTEXT_FULL`, chained off a successful `READ TOC` -- rather than something
+the console asks for. `disc_text()` returns the decoded struct or NULL;
+`cdtext` is now only a view of it.
+
+One guard was needed, and it is the kind that is obvious only after M8:
+
+```c
+static bool text_unsupported;
+```
+
+Reading CD-Text automatically means a drive that answers format 5 by stalling
+the data phase would cost a 5-second timeout **and a host-stack restart on
+every disc insert** -- turning an optional nicety into a permanent tax on
+every disc. One refusal is remembered, and only a drive attaching clears it,
+because a different drive may well support what this one does not.
+
+### The title on the panel
+
+128 px at a 6-pixel pitch is 21 characters, and the state row already carried
+the phase word on the left and the drive state on the right.
+
+The title replaces **the phase word, and only while playing.** That is the
+whole argument: `PLAYING` beside a clock that is visibly counting says
+nothing, while `BUFFERING`, `PAUSED`, `NO DISC` and the rest are the only
+place that information appears at all. So the title takes space that was being
+wasted, and nowhere else.
+
+```
+ 9:21                TRK  9
+                   OF 03:56
+Stein um Stein        idle
+[##############......]
+```
+
+Truncation, not clipping. The right-hand field is placed from the panel edge,
+so a long title would be drawn straight through it and leave both unreadable
+-- clipping at the panel edge, which the framebuffer does for free, is not
+enough. The title is cut to `21 - strlen(right) - 1` characters first.
+
+And the underrun alert still wins the right-hand field, which now also makes
+the title shrink: `!99999` is six characters, so the title gets fourteen.
+
+### The tests
+
+`test_ui.c` gained four, and the way they look at the panel matters. Each
+compares the *column occupancy of the whole state row band*, y 17 to 23,
+rather than one scanline -- because a single row can be blank for every glyph
+in a word, which would let an "is the ink the same" assertion pass without
+looking at anything.
+
+| Test | What it pins |
+|---|---|
+| title replaces the phase word | the row changes, starts at x=0, and an empty or NULL title falls back byte for byte |
+| only while playing | all seven other phases render identically with and without a title |
+| a long title does not overlap | with `BLOCKED` on the right, every column from x=78 is **identical** to the render with no title at all |
+| underruns still win | the alert displaces the drive word and the title shrinks to fourteen cells |
+
+The overlap test is the one worth having: it is the failure that would have
+looked fine in every short-title case and only shown up on someone else's
+disc.
+
+1016 checks in `ui`, 118 in `cd_text`.

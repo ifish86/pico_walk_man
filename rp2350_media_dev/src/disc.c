@@ -85,6 +85,8 @@ typedef enum {
     OP_SENSE,
     OP_TOC_HEADER,
     OP_TOC_FULL,
+    OP_CDTEXT_HEADER,
+    OP_CDTEXT_FULL,
     OP_APP /* submitted by a caller through disc_submit() */
 } scsi_op_t;
 
@@ -95,6 +97,8 @@ static const char *op_name(scsi_op_t op) {
         case OP_SENSE:      return "REQUEST SENSE";
         case OP_TOC_HEADER: return "READ TOC (header)";
         case OP_TOC_FULL:   return "READ TOC";
+        case OP_CDTEXT_HEADER: return "READ TOC (CD-Text header)";
+        case OP_CDTEXT_FULL:   return "READ TOC (CD-Text)";
         case OP_APP:        return "application command";
         default:            return "?";
     }
@@ -250,6 +254,38 @@ static bool issue_sense(uint8_t daddr) {
  * whole response, so ask for the header first rather than guessing a size.
  * Requesting more than the drive wants to send makes some drives stall the
  * data phase instead of short-transferring it. */
+/*
+ * CD-Text, read once per disc straight after the TOC.
+ *
+ * 4 kB of raw packs is far more than any disc seen in practice needs -- the
+ * worked example was 418 bytes -- and comfortably more than cd_text_t's arena
+ * can store anyway, so the limit that bites first is the arena, which reports
+ * when it fills.
+ */
+#define CDTEXT_READ_BYTES 4096u
+static uint8_t   cdtext_buf[CDTEXT_READ_BYTES];
+static uint16_t  cdtext_want_bytes;
+static cd_text_t text_cache;
+static bool      text_valid;
+
+/*
+ * Set when a drive refuses format 5, and cleared only when a drive attaches.
+ *
+ * Without it, a drive that answers format 5 by stalling the data phase would
+ * cost a 5-second timeout and a host-stack restart on every single disc
+ * insert -- turning an optional nicety into a permanent tax. One refusal per
+ * drive is enough to learn from.
+ */
+static bool text_unsupported;
+
+static bool issue_cdtext(uint8_t daddr, scsi_op_t op, uint16_t want) {
+    uint8_t cdb[16];
+    size_t len = cd_cdb_read_toc(cdb, CD_TOC_FORMAT_CD_TEXT, 0, want, false);
+    memset(cdtext_buf, 0, want);
+    cdtext_want_bytes = want;
+    return scsi_issue(daddr, op, cdb, len, cdtext_buf, want);
+}
+
 static bool issue_toc_header(uint8_t daddr) {
     uint8_t cdb[16];
     size_t len = cd_cdb_read_toc(cdb, CD_TOC_FORMAT_TOC, 0,
@@ -318,6 +354,7 @@ static void set_disc_state(cd_media_status_t next) {
 
     if (cd_media_invalidates_toc(next) && toc_valid) {
         toc_valid = false;
+        text_valid = false;
         printf("disc: cached TOC discarded\n");
     }
 }
@@ -439,6 +476,72 @@ static void handle_toc_full_done(uint8_t status, uint32_t residue) {
 
     toc_valid = true;
     print_toc(&toc_cache);
+
+    /* CD-Text lives in the lead-in and is disc metadata like the TOC, so it
+     * is read here rather than waiting for someone to ask. Same two-step
+     * read: the header carries the length. */
+    if (!text_unsupported &&
+        !issue_cdtext(drive_daddr, OP_CDTEXT_HEADER, CD_TOC_HEADER_BYTES)) {
+        /* Not worth a retry: the next disc will come back through here. */
+        printf("disc: could not queue the CD-Text read\n");
+    }
+}
+
+static void handle_cdtext_header_done(uint8_t daddr, uint8_t status,
+                                      uint32_t residue) {
+    if (status != MSC_CSW_STATUS_PASSED) {
+        printf("disc: no CD-Text (the drive refused format 5); not asking"
+               " again for this drive\n");
+        text_unsupported = true;
+        return;
+    }
+    if (residue > CD_TOC_HEADER_BYTES - 2u) {
+        printf("disc: CD-Text header short; skipping\n");
+        return;
+    }
+
+    uint32_t total = (uint32_t)cd_get_be16(cdtext_buf) + 2u;
+    if (total <= CD_TOC_HEADER_BYTES) {
+        printf("disc: no CD-Text on this disc\n");
+        return;
+    }
+    if (total > CDTEXT_READ_BYTES) {
+        printf("disc: CD-Text is %lu bytes, reading the first %u\n",
+               (unsigned long)total, (unsigned)CDTEXT_READ_BYTES);
+        total = CDTEXT_READ_BYTES;
+    }
+    if (!issue_cdtext(daddr, OP_CDTEXT_FULL, (uint16_t)total)) {
+        printf("disc: could not queue the CD-Text read\n");
+    }
+}
+
+static void handle_cdtext_full_done(uint8_t status, uint32_t residue) {
+    if (status != MSC_CSW_STATUS_PASSED) {
+        printf("disc: CD-Text read failed (CSW %u); skipping\n", status);
+        return;
+    }
+    uint32_t got = (residue <= cdtext_want_bytes)
+                       ? (cdtext_want_bytes - residue) : 0u;
+
+    size_t payload = cd_text_payload_bytes(cdtext_buf, got);
+    cd_text_init(&text_cache);
+    if (payload == 0u ||
+        !cd_text_parse(&text_cache, &cdtext_buf[CD_TOC_HEADER_BYTES], payload,
+                       0 /* block 0: the first language */)) {
+        printf("disc: CD-Text present but nothing decoded\n");
+        return;
+    }
+
+    text_valid = true;
+    const char *who = cd_text_disc_performer(&text_cache);
+    printf("disc: CD-Text \"%s\"%s%s (%s)\n",
+           cd_text_disc_title(&text_cache),
+           (who[0] != '\0') ? " by " : "", who,
+           cd_text_language_str(text_cache.language));
+    if (text_cache.bad_crc > 0u || text_cache.arena_full) {
+        printf("disc: CD-Text warning: %u bad CRC%s\n", text_cache.bad_crc,
+               text_cache.arena_full ? ", arena full" : "");
+    }
 }
 
 static void handle_event(const disc_event_t *ev) {
@@ -453,6 +556,8 @@ static void handle_event(const disc_event_t *ev) {
                 drive_daddr = 0;
                 in_flight = OP_NONE;
                 toc_valid = false;
+                text_valid = false;
+                text_unsupported = false;
                 disc_state_valid = false;
                 last_sense_valid = false;
                 printf("usb: drive gone; waiting for another\n");
@@ -485,6 +590,8 @@ static void handle_event(const disc_event_t *ev) {
                 case OP_SENSE:      handle_sense_done(ev->daddr, ev->status); break;
                 case OP_TOC_HEADER: handle_toc_header_done(ev->daddr, ev->status, ev->residue); break;
                 case OP_TOC_FULL:   handle_toc_full_done(ev->status, ev->residue); break;
+                case OP_CDTEXT_HEADER: handle_cdtext_header_done(ev->daddr, ev->status, ev->residue); break;
+                case OP_CDTEXT_FULL:   handle_cdtext_full_done(ev->status, ev->residue); break;
                 default: break;
             }
             break;
@@ -629,7 +736,16 @@ bool disc_has_toc(void) { return toc_valid; }
 const cd_toc_t *disc_toc(void) { return toc_valid ? &toc_cache : NULL; }
 bool disc_busy(void) { return in_flight != OP_NONE; }
 bool disc_polling(void) { return polling_enabled; }
-void disc_invalidate_toc(void) { toc_valid = false; }
+void disc_invalidate_toc(void) { toc_valid = false; text_valid = false; }
+
+const cd_text_t *disc_text(void) { return text_valid ? &text_cache : NULL; }
+const uint8_t *disc_text_packs(size_t *bytes) {
+    size_t payload = text_valid
+                         ? cd_text_payload_bytes(cdtext_buf, cdtext_want_bytes)
+                         : 0u;
+    if (bytes != NULL) { *bytes = payload; }
+    return (payload > 0u) ? &cdtext_buf[CD_TOC_HEADER_BYTES] : NULL;
+}
 
 void disc_set_polling(bool enabled) {
     polling_enabled = enabled;

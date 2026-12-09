@@ -50,6 +50,7 @@ typedef struct {
     uint16_t ring_permille;  /* buffer fill, 0..1000 */
     uint64_t underruns;      /* 0 hides the alert field */
     const char *drive;       /* "idle"/"read"/"STALL", or NULL to omit */
+    const char *title;       /* CD-Text track title, NULL or "" when none */
 } ui_status_t;
 
 /*

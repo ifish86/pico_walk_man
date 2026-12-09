@@ -934,6 +934,12 @@ static void ui_build(ui_status_t *st) {
         st->track = cd_player_track_at(toc, lba);
         st->elapsed_sectors = cd_player_track_offset(toc, st->track, lba);
         st->length_sectors = cd_player_track_length(toc, st->track);
+        /* NULL when the disc has no CD-Text, which ui_render() treats as "no
+         * title" and falls back to the phase word. */
+        const cd_text_t *txt = disc_text();
+        if (txt != NULL) {
+            st->title = cd_text_track_title(txt, st->track);
+        }
     } else {
         /* Nothing playing: name the track `play` would start from, and leave
          * the length at 0 so the second line falls back to "OF <count>". */
@@ -1235,33 +1241,10 @@ static void cmd_status(void) {
  * the drive costs 28 sectors of headroom out of 1749.
  */
 /*
- * CD-Text probe: READ TOC/PMA/ATIP with format 5.
- *
- * Deliberately not a parser. Not every disc carries CD-Text, so the first
- * question is whether this one does, and that is one command rather than the
- * pack reassembly, CRC checking and multi-block string handling a real
- * implementation needs.
- *
- * The reply is a 4-byte header -- a big-endian length, then two reserved
- * bytes -- followed by an integral number of 18-byte packs (MMC-3 Annex J).
- * The length field excludes its own two bytes, so the payload is len - 2.
- *
- * TWO STEPS, NOT ONE, and this is not a nicety. The first version of this
- * probe asked for a flat 2048 bytes, and disc.c had the answer written in it
- * since M1, four lines above the TOC reader:
- *
- *   "Requesting more than the drive wants to send makes some drives stall the
- *    data phase instead of short-transferring it."
- *
- * Which is exactly what happened: the ASUS SBC-06D2X-U stalled, nothing
- * completed, the 5 s timeout fired, and the abandoned transfer left EPX
- * wedged -- from the console, with no playback running to notice. The disc
- * turned out to have full CD-Text all along. So: ask for the 4-byte header,
- * take the length, then ask for exactly that many bytes.
+ * CD-Text printing. The reading is disc.c's job -- it owns the lead-in and
+ * reads CD-Text once per disc straight after the TOC -- so this is only a
+ * view of what is already decoded.
  */
-#define CDTEXT_MAX_BYTES 2048u
-static uint8_t cdtext_buf[CDTEXT_MAX_BYTES];
-
 static const char *cdtext_pack_name(uint8_t id1) {
     switch (id1) {
         case 0x80: return "TITLE";
@@ -1281,25 +1264,17 @@ static const char *cdtext_pack_name(uint8_t id1) {
     }
 }
 
-/* `want` is passed through as the callback's ctx, so the completion knows what
- * it asked for and can turn the CSW residue into a byte count. */
-static bool cdtext_issue(uint16_t want, disc_done_fn done) {
-    uint8_t cdb[16];
-    size_t n = cd_cdb_read_toc(cdb, CD_TOC_FORMAT_CD_TEXT, 0, want, false);
-    memset(cdtext_buf, 0, want);
-    return disc_submit(cdb, n, cdtext_buf, want, done,
-                       (void *)(uintptr_t)want);
-}
-
-/* The decoded strings, kept for the display to use. ~2 kB. */
-static cd_text_t disc_text;
-static bool      cdtext_raw;
-
-static void cdtext_print_packs(const uint8_t *packs, uint32_t count) {
-    for (uint32_t i = 0; i < count; i++) {
+static void cdtext_print_packs(void) {
+    size_t bytes = 0;
+    const uint8_t *packs = disc_text_packs(&bytes);
+    if (packs == NULL) {
+        return;
+    }
+    size_t count = bytes / CD_TEXT_PACK_BYTES;
+    for (size_t i = 0; i < count; i++) {
         const uint8_t *q = &packs[i * CD_TEXT_PACK_BYTES];
         char text[13];
-        for (uint32_t c = 0; c < 12u; c++) {
+        for (unsigned c = 0; c < 12u; c++) {
             uint8_t ch = q[4u + c];
             /* A pack's 12 bytes are not a string: they can hold the tail of
              * one, a NUL separator and the head of the next. Show the shape
@@ -1308,127 +1283,52 @@ static void cdtext_print_packs(const uint8_t *packs, uint32_t count) {
                                               ? (char)ch : '?');
         }
         text[12] = '\0';
-        ASYNC_PRINTF("  %3lu  %02x %-10s trk %2u seq %3u blk %02x %s |%s|\n",
-                     (unsigned long)i, q[0], cdtext_pack_name(q[0]), q[1],
-                     q[2], q[3],
-                     cd_text_pack_crc_ok(q) ? "ok " : "CRC", text);
+        printf("  %3lu  %02x %-10s trk %2u seq %3u blk %02x %s |%s|\n",
+               (unsigned long)i, q[0], cdtext_pack_name(q[0]), q[1], q[2],
+               q[3], cd_text_pack_crc_ok(q) ? "ok " : "CRC", text);
     }
-}
-
-static void cdtext_body_done(bool ok, uint8_t csw, uint32_t residue, void *ctx) {
-    uint32_t want = (uint32_t)(uintptr_t)ctx;
-    if (!ok) {
-        ASYNC_PRINTF("cdtext: the %lu-byte read failed (CSW %u)\n",
-                     (unsigned long)want, csw);
-        return;
-    }
-    uint32_t got = (residue < want) ? (want - residue) : 0u;
-
-    size_t payload = cd_text_payload_bytes(cdtext_buf, got);
-    if (payload == 0u) {
-        ASYNC_PRINTF("cdtext: %lu bytes back, no usable packs\n",
-                     (unsigned long)got);
-        return;
-    }
-    const uint8_t *packs = &cdtext_buf[CD_TEXT_HEADER_BYTES];
-    uint32_t count = (uint32_t)(payload / CD_TEXT_PACK_BYTES);
-
-    ASYNC_PRINTF("cdtext: %lu bytes, %lu packs\n",
-                 (unsigned long)got, (unsigned long)count);
-    if (cdtext_raw) {
-        cdtext_print_packs(packs, count);
-    }
-
-    cd_text_init(&disc_text);
-    if (!cd_text_parse(&disc_text, packs, payload, 0 /* block 0 */)) {
-        ASYNC_PRINTF("cdtext: packs present but nothing decoded in block 0\n");
-        return;
-    }
-
-    ASYNC_PRINTF("\n--- CD-Text (%s, %s) ---\n",
-                 cd_text_language_str(disc_text.language),
-                 cd_text_charset_str(disc_text.charset));
-    ASYNC_PRINTF("  disc      %s\n", cd_text_disc_title(&disc_text));
-    const char *dp = cd_text_disc_performer(&disc_text);
-    if (dp[0] != '\0') {
-        ASYNC_PRINTF("            %s\n", dp);
-    }
-
-    const cd_toc_t *toc = disc_toc();
-    uint8_t last = toc ? toc->last_track : disc_text.last_track;
-    for (uint8_t tr = 1; tr <= last && tr < CD_TEXT_MAX_TRACKS; tr++) {
-        const char *ti = cd_text_track_title(&disc_text, tr);
-        const char *pe = cd_text_track_performer(&disc_text, tr);
-        if (ti[0] == '\0' && pe[0] == '\0') {
-            continue;
-        }
-        ASYNC_PRINTF("  track %2u  %s%s%s\n", tr, ti,
-                     (pe[0] != '\0') ? " -- " : "", pe);
-    }
-
-    if (disc_text.bad_crc > 0u || disc_text.truncated > 0u ||
-        disc_text.arena_full) {
-        /* Worth saying out loud: a dropped pack corrupts the stream around
-         * it, so this is "the text may be wrong", not "slightly short". */
-        ASYNC_PRINTF("  warning   %u bad CRC, %u truncated%s\n",
-                     disc_text.bad_crc, disc_text.truncated,
-                     disc_text.arena_full ? ", arena full" : "");
-    }
-    ASYNC_PRINTF("\n");
-}
-
-static void cdtext_header_done(bool ok, uint8_t csw, uint32_t residue, void *ctx) {
-    (void)ctx;
-    (void)residue;
-    if (!ok) {
-        ASYNC_PRINTF("cdtext: header read failed (CSW %u); this drive may not"
-                     " support format 5\n", csw);
-        return;
-    }
-
-    /* Big-endian, and it excludes its own two bytes. */
-    uint32_t len = ((uint32_t)cdtext_buf[0] << 8) | cdtext_buf[1];
-    uint32_t total = len + 2u;
-    if (total <= 4u) {
-        ASYNC_PRINTF("cdtext: header length %lu -- no CD-Text on this disc\n",
-                     (unsigned long)len);
-        return;
-    }
-    if (total > CDTEXT_MAX_BYTES) {
-        /* The spec allows 3640 packs = 65,520 bytes, fifteen short of the
-         * 65,535-byte ceiling above which msc_host.c truncates silently.
-         * The probe only needs enough to answer the question. */
-        ASYNC_PRINTF("cdtext: %lu bytes available, reading the first %lu\n",
-                     (unsigned long)total, (unsigned long)CDTEXT_MAX_BYTES);
-        total = CDTEXT_MAX_BYTES;
-    }
-
-    /* Chaining from the callback is supported: disc.c clears the command slot
-     * before calling out, precisely so a caller can do this. */
-    if (!cdtext_issue((uint16_t)total, cdtext_body_done)) {
-        ASYNC_PRINTF("cdtext: could not issue the %lu-byte read\n",
-                     (unsigned long)total);
-        return;
-    }
-    ASYNC_PRINTF("cdtext: %lu bytes of CD-Text; reading\n",
-                 (unsigned long)total);
 }
 
 static void cmd_cdtext(bool raw) {
-    cdtext_raw = raw;
-    if (state != ST_STOPPED) {
-        printf("cdtext: stop playback first; this needs the command slot\n");
+    const cd_text_t *t = disc_text();
+    if (t == NULL) {
+        printf("cdtext: none for this disc%s\n",
+               disc_has_toc() ? "" : " (no TOC yet)");
         return;
     }
-    if (!disc_present()) {
-        printf("cdtext: no drive\n");
-        return;
+
+    if (raw) {
+        cdtext_print_packs();
     }
-    if (!cdtext_issue(CD_TOC_HEADER_BYTES, cdtext_header_done)) {
-        printf("cdtext: drive busy, try again\n");
-        return;
+
+    printf("\n--- CD-Text (%s, %s) ---\n",
+           cd_text_language_str(t->language),
+           cd_text_charset_str(t->charset));
+    printf("  disc      %s\n", cd_text_disc_title(t));
+    const char *dp = cd_text_disc_performer(t);
+    if (dp[0] != '\0') {
+        printf("            %s\n", dp);
     }
-    printf("cdtext: reading the lead-in header...\n");
+
+    const cd_toc_t *toc = disc_toc();
+    uint8_t last = toc ? toc->last_track : t->last_track;
+    for (uint8_t tr = 1; tr <= last && tr < CD_TEXT_MAX_TRACKS; tr++) {
+        const char *ti = cd_text_track_title(t, tr);
+        const char *pe = cd_text_track_performer(t, tr);
+        if (ti[0] == '\0' && pe[0] == '\0') {
+            continue;
+        }
+        printf("  track %2u  %s%s%s\n", tr, ti,
+               (pe[0] != '\0') ? " -- " : "", pe);
+    }
+
+    if (t->bad_crc > 0u || t->truncated > 0u || t->arena_full) {
+        /* Worth saying out loud: a dropped pack corrupts the stream around
+         * it, so this is "the text may be wrong", not "slightly short". */
+        printf("  warning   %u bad CRC, %u truncated%s\n", t->bad_crc,
+               t->truncated, t->arena_full ? ", arena full" : "");
+    }
+    printf("\n");
 }
 
 static void cmd_screen(void) {

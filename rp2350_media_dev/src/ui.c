@@ -1,6 +1,7 @@
 #include "ui.h"
 
 #include <stdio.h>
+#include <string.h>
 
 #include "cd_msf.h"
 
@@ -118,10 +119,15 @@ void ui_render(ssd1306_fb_t *fb, const ui_status_t *st) {
     }
     ssd1306_fb_text_right(fb, SSD1306_WIDTH, ROW_COUNT, buf, 1);
 
-    ssd1306_fb_text(fb, 0, ROW_STATE, ui_phase_word(st->phase), 1);
-
-    /* Underruns displace the drive state, because an underrun is the one
-     * thing on this screen worth interrupting for. */
+    /*
+     * Underruns displace the drive state, because an underrun is the one
+     * thing on this screen worth interrupting for. Decided before the left of
+     * this row, because whatever goes there has to fit beside it.
+     *
+     * `buf` is finished with by now -- the two right-aligned fields above are
+     * already drawn -- so the underrun text can borrow it.
+     */
+    const char *right = NULL;
     if (st->underruns > 0) {
         unsigned long long u = st->underruns;
         if (u > 99999ull) {
@@ -129,9 +135,45 @@ void ui_render(ssd1306_fb_t *fb, const ui_status_t *st) {
                            * push the '!' off the panel */
         }
         snprintf(buf, sizeof(buf), "!%llu", u);
-        ssd1306_fb_text_right(fb, SSD1306_WIDTH, ROW_STATE, buf, 1);
+        right = buf;
     } else if (st->drive != NULL) {
-        ssd1306_fb_text_right(fb, SSD1306_WIDTH, ROW_STATE, st->drive, 1);
+        right = st->drive;
+    }
+
+    /*
+     * The left of this row is the track title when there is one and the
+     * transport is playing, and the phase word otherwise.
+     *
+     * Replacing the word is the point: "PLAYING" next to a clock that is
+     * visibly counting says nothing, while every other phase -- BUFFERING,
+     * PAUSED, NO DISC -- is the only place that information appears at all.
+     * So the title takes the space, and only where the space was being
+     * wasted.
+     */
+    const char *left = ui_phase_word(st->phase);
+    if (st->phase == UI_PLAYING && st->title != NULL && st->title[0] != '\0') {
+        left = st->title;
+    }
+
+    /*
+     * Truncate rather than overlap. The right field is placed from the panel
+     * edge, so a long title would be drawn straight through it and leave both
+     * unreadable; clipping at the panel edge, which the framebuffer does for
+     * free, is not enough. One glyph cell of gap between them.
+     */
+    char trimmed[SSD1306_WIDTH / SSD1306_ADVANCE + 1u];
+    size_t room = sizeof(trimmed) - 1u;
+    size_t taken = (right != NULL) ? strlen(right) + 1u : 0u;
+    size_t avail = (room > taken) ? room - taken : 0u;
+    if (strlen(left) > avail) {
+        memcpy(trimmed, left, avail);
+        trimmed[avail] = '\0';
+        left = trimmed;
+    }
+    ssd1306_fb_text(fb, 0, ROW_STATE, left, 1);
+
+    if (right != NULL) {
+        ssd1306_fb_text_right(fb, SSD1306_WIDTH, ROW_STATE, right, 1);
     }
 
     draw_bar(fb, st->ring_permille);

@@ -22,6 +22,7 @@
 #include <stdint.h>
 
 #include "cd_sense.h"
+#include "cd_text.h"
 #include "cd_toc.h"
 
 /* Called from disc_task() when an application command finishes.
@@ -69,6 +70,17 @@ bool disc_submit(const uint8_t *cdb, size_t cdb_len, void *data, uint32_t bytes,
  */
 void disc_set_polling(bool enabled);
 bool disc_polling(void);
+
+/*
+ * The disc's CD-Text, or NULL when the disc has none, the drive will not
+ * report it, or no disc is loaded. Read once per disc straight after the TOC,
+ * and discarded with it.
+ */
+const cd_text_t *disc_text(void);
+
+/* The raw packs behind disc_text(), for the console's `cdtext raw`. NULL when
+ * there are none; `bytes` is always a multiple of CD_TEXT_PACK_BYTES. */
+const uint8_t *disc_text_packs(size_t *bytes);
 
 /* Force the cached TOC to be re-read on the next poll. */
 void disc_invalidate_toc(void);

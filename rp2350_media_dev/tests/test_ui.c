@@ -318,6 +318,165 @@ static void test_phase_words(void) {
     CHECK_STR_EQ(ui_phase_word((ui_phase_t)999), "?");
 }
 
+/* --- CD-Text titles ----------------------------------------------------- */
+
+/*
+ * Column occupancy of the whole state row (y 17..23), as '#' and '.'.
+ *
+ * Every row of the band, not one scanline: a single row can be blank for
+ * every glyph in a word, which would make an "is the ink the same" assertion
+ * pass without looking at anything.
+ */
+static void state_band(const ssd1306_fb_t *fb, char *out) {
+    char row[SSD1306_WIDTH + 1];
+    for (unsigned x = 0; x < SSD1306_WIDTH; x++) {
+        out[x] = '.';
+    }
+    out[SSD1306_WIDTH] = '\0';
+    for (int y = 17; y <= 23; y++) {
+        ssd1306_fb_row_str(fb, y, row, sizeof(row));
+        for (unsigned x = 0; x < SSD1306_WIDTH; x++) {
+            if (row[x] == '#') {
+                out[x] = '#';
+            }
+        }
+    }
+}
+
+static void test_title_replaces_the_phase_word(void) {
+    ssd1306_fb_t fb;
+    char word[SSD1306_WIDTH + 1], titled[SSD1306_WIDTH + 1];
+    char back[SSD1306_WIDTH + 1];
+
+    ui_status_t st = playing_status();
+    ui_render(&fb, &st);
+    state_band(&fb, word);
+
+    st.title = "Stein um Stein";
+    ui_render(&fb, &st);
+    state_band(&fb, titled);
+    show("title", &fb);
+
+    /* The row changed, so the title really did take the space. */
+    CHECK(strcmp(word, titled) != 0);
+
+    /* It starts at the left edge: 'S' has ink in its first column. */
+    CHECK_EQ(titled[0], '#');
+
+    /* 14 characters at a 6-pixel pitch reach x=83, and the drive field is
+     * still on the right, so the row carries both. */
+    CHECK_EQ(titled[13u * SSD1306_ADVANCE + 2u], '#');
+
+    /* An empty or absent title falls back to the phase word, byte for byte. */
+    st.title = "";
+    ui_render(&fb, &st);
+    state_band(&fb, back);
+    CHECK_STR_EQ(back, word);
+
+    st.title = NULL;
+    ui_render(&fb, &st);
+    state_band(&fb, back);
+    CHECK_STR_EQ(back, word);
+}
+
+static void test_title_only_while_playing(void) {
+    /* Every other phase is the only place its word appears, so a title must
+     * not displace it. */
+    static const ui_phase_t others[] = {
+        UI_NO_DRIVE, UI_NO_DISC, UI_READING, UI_NO_AUDIO,
+        UI_STOPPED, UI_BUFFERING, UI_PAUSED,
+    };
+    for (unsigned i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+        ssd1306_fb_t fb;
+        char without[SSD1306_WIDTH + 1], with[SSD1306_WIDTH + 1];
+
+        ui_status_t st = playing_status();
+        st.phase = others[i];
+        ui_render(&fb, &st);
+        state_band(&fb, without);
+
+        st.title = "Dalai Lama";
+        ui_render(&fb, &st);
+        state_band(&fb, with);
+
+        CHECK_STR_EQ(with, without);
+    }
+}
+
+static void test_a_long_title_does_not_overlap_the_right_field(void) {
+    ssd1306_fb_t fb;
+    char drive_only[SSD1306_WIDTH + 1], with_title[SSD1306_WIDTH + 1];
+
+    ui_status_t st = playing_status();
+    st.drive = "BLOCKED";
+    ui_render(&fb, &st);
+    state_band(&fb, drive_only);
+
+    st.title = "A Title Much Longer Than The Panel Is Wide";
+    ui_render(&fb, &st);
+    state_band(&fb, with_title);
+    show("long title", &fb);
+
+    /*
+     * "BLOCKED" is 7 characters, plus one cell of gap, leaves 13 for the
+     * title -- so from x = 13 * 6 = 78 the row belongs to the right field and
+     * must be untouched. Clipping at the panel edge, which the framebuffer
+     * does for free, would not have been enough: the title would have been
+     * drawn straight through the drive word.
+     */
+    const unsigned right_start = 13u * SSD1306_ADVANCE;
+    for (unsigned x = right_start; x < SSD1306_WIDTH; x++) {
+        CHECK_EQ(with_title[x], drive_only[x]);
+    }
+
+    /* The truncated title is still there to the left. */
+    bool ink_left = false;
+    for (unsigned x = 0; x < right_start; x++) {
+        if (with_title[x] == '#') { ink_left = true; }
+    }
+    CHECK(ink_left);
+
+    /* With no right-hand field the title gets the whole row. */
+    st.drive = NULL;
+    st.underruns = 0;
+    ui_render(&fb, &st);
+    char full[SSD1306_WIDTH + 1];
+    state_band(&fb, full);
+    bool ink_far_right = false;
+    for (unsigned x = right_start; x < SSD1306_WIDTH; x++) {
+        if (full[x] == '#') { ink_far_right = true; }
+    }
+    CHECK(ink_far_right);
+}
+
+static void test_underruns_still_win_the_right_field(void) {
+    /* An underrun must still displace the drive word with a title competing
+     * for the same row, and the title must shrink to fit the wider field. */
+    ssd1306_fb_t fb;
+    char alert[SSD1306_WIDTH + 1], quiet[SSD1306_WIDTH + 1];
+
+    ui_status_t st = playing_status();
+    st.drive = "read";
+    st.title = "A Title Much Longer Than The Panel Is Wide";
+
+    ui_render(&fb, &st);
+    state_band(&fb, quiet);
+
+    st.underruns = 99999;
+    ui_render(&fb, &st);
+    state_band(&fb, alert);
+    CHECK(strcmp(alert, quiet) != 0);
+
+    /* "!99999" is 6 characters, so the title is cut at 14 cells and columns
+     * from 14 * 6 = 84 are the alert's. */
+    const unsigned right_start = 14u * SSD1306_ADVANCE;
+    bool ink = false;
+    for (unsigned x = right_start; x < SSD1306_WIDTH; x++) {
+        if (alert[x] == '#') { ink = true; }
+    }
+    CHECK(ink);
+}
+
 int main(int argc, char **argv) {
     verbose = (argc > 1 && strcmp(argv[1], "-v") == 0);
     test_the_message_screens();
@@ -329,5 +488,9 @@ int main(int argc, char **argv) {
     test_stopped_shows_the_track_count();
     test_rendering_is_idempotent();
     test_phase_words();
+    test_title_replaces_the_phase_word();
+    test_title_only_while_playing();
+    test_a_long_title_does_not_overlap_the_right_field();
+    test_underruns_still_win_the_right_field();
     TEST_REPORT("ui");
 }
