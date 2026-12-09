@@ -57,13 +57,34 @@ uint32_t cd_tone_phase_inc(uint32_t fs_hz, uint32_t freq_hz);
 int16_t cd_tone_next(cd_tone_t *t);
 
 /*
+ * Which channels get the tone. The others get digital silence.
+ *
+ * This exists because a tone in both channels cannot detect a channel swap:
+ * the two words are bit-identical, so left and right are indistinguishable by
+ * ear, on a scope and in a capture. M4's `run 600` could not have caught a
+ * swap, and did not. Driving one channel at a time is the only thing that
+ * proves the whole path -- PIO word order, LRCLK phase, the DAC's one-bit
+ * delay and the wiring -- lands word 0 in the left ear.
+ */
+#define CD_TONE_CH_LEFT  0x1u
+#define CD_TONE_CH_RIGHT 0x2u
+#define CD_TONE_CH_BOTH  (CD_TONE_CH_LEFT | CD_TONE_CH_RIGHT)
+
+/*
  * Fill `frames` stereo frames in the I2S word layout cd_audio.h describes:
- * two 32-bit words per frame, sample in the top 16 bits, left first. The
- * same sample goes to both channels, so a scope or a meter sees identical
- * left and right -- which also makes a swapped or dead channel obvious.
+ * two 32-bit words per frame, sample in the top 16 bits, left first. Channels
+ * not named in `mask` are filled with digital silence.
+ *
+ * The phase advances once per frame whatever the mask, so muting a channel
+ * does not change the frequency of the one that is left.
  *
  * `out` needs room for frames * CD_WORDS_PER_FRAME words.
  */
+void cd_tone_fill_i2s_ch(cd_tone_t *t, uint32_t *out, size_t frames,
+                         unsigned mask);
+
+/* Both channels: the same sample in each, which makes a dead channel obvious
+ * but a swapped one invisible. Use cd_tone_fill_i2s_ch() to test ordering. */
 void cd_tone_fill_i2s(cd_tone_t *t, uint32_t *out, size_t frames);
 
 #endif

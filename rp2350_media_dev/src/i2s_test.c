@@ -55,6 +55,18 @@ static cd_tone_t tone;
 static uint32_t  applied_freq;
 static int32_t   applied_amp;
 
+/*
+ * Which channels carry the tone. Written by core 0, read by core 1 in the
+ * fill callback; a single word, so no lock is needed and a torn read is not
+ * possible. The only cost of core 1 seeing an old value is one 13.3 ms block
+ * of the previous channel, which is inaudible against a 3-second listen.
+ *
+ * `both` is the default because every other test here wants it. Left or right
+ * alone is what proves channel ordering, which identical channels cannot:
+ * see cd_tone.h.
+ */
+static volatile unsigned req_chan = CD_TONE_CH_BOTH;
+
 /* --- core 1: the audio path --- */
 
 static bool __not_in_flash_func(tone_fill)(uint32_t *words, void *ctx) {
@@ -80,7 +92,7 @@ static bool __not_in_flash_func(tone_fill)(uint32_t *words, void *ctx) {
         return true;
     }
 
-    cd_tone_fill_i2s(&tone, words, MEDIA_I2S_HALF_FRAMES);
+    cd_tone_fill_i2s_ch(&tone, words, MEDIA_I2S_HALF_FRAMES, req_chan);
     return true;
 }
 
@@ -105,6 +117,12 @@ static uint32_t run_seconds;
 
 static bool word_is(const char **p, const char *word) {
     const char *s = *p;
+    /* Skip leading whitespace, as next_u32() does. Without this a second
+     * keyword on a line never matches: after "chan" the cursor sits on the
+     * space before "left". */
+    while (*s == ' ' || *s == '\t') {
+        s++;
+    }
     size_t n = strlen(word);
     if (strncmp(s, word, n) != 0) {
         return false;
@@ -147,6 +165,7 @@ static void print_help(void) {
         "  help              this list\n"
         "  tone <hz>         set the tone frequency (phase is preserved)\n"
         "  amp <percent>     amplitude, 0..100 of full scale (50 = -6 dBFS)\n"
+        "  chan <l|r|both>   which channel carries the tone (proves L/R order)\n"
         "  silence           output digital silence, clocks still running\n"
         "  on                resume the tone\n"
         "  fs                measure the frame rate since the last `fs`\n"
@@ -226,6 +245,20 @@ static void run_line(void) {
         } else {
             printf("usage: amp <0..100>\n");
         }
+    } else if (word_is(&p, "chan")) {
+        if (word_is(&p, "left") || word_is(&p, "l")) {
+            req_chan = CD_TONE_CH_LEFT;
+            printf("chan: LEFT only -- you should hear this in the left ear\n");
+        } else if (word_is(&p, "right") || word_is(&p, "r")) {
+            req_chan = CD_TONE_CH_RIGHT;
+            printf("chan: RIGHT only -- you should hear this in the right ear\n");
+        } else if (word_is(&p, "both") || word_is(&p, "b")) {
+            req_chan = CD_TONE_CH_BOTH;
+            printf("chan: both\n");
+        } else {
+            printf("usage: chan <left|right|both>\n");
+        }
+        req_silence = false;
     } else if (word_is(&p, "silence")) {
         req_silence = true;
         printf("silence: BCLK and LRCLK keep running\n");

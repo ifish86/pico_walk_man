@@ -3297,3 +3297,55 @@ already given the reason and `transport_stop()` repeats it.
 
 The drive was never unplugged, so whether a replug clears EPX remains the open
 question, and with it whether `hcd_edpt_abort_xfer()` needs writing.
+
+## L/R channel ordering: the test that can actually detect a swap
+
+Nothing in this project has ever proved that the left channel of a disc comes
+out of the left ear. The reason is in the tone filler:
+
+```c
+out[i * CD_WORDS_PER_FRAME]      = s; /* left */
+out[i * CD_WORDS_PER_FRAME + 1u] = s; /* right */
+```
+
+The two words are bit-identical. A swap is therefore undetectable -- by ear,
+on a scope, in a capture -- and M4's `run 600` could not have caught one. The
+header comment even claimed identical channels "makes a swapped or dead
+channel obvious", which is half right: a dead channel, yes; a swapped one,
+never.
+
+A desk read of `i2s.pio` against the PCM5102A's one-bit delay would only show
+what the PIO *intends*. It cannot see the LRCLK phase as the DAC latches it,
+and it cannot see the wiring between the DAC and whatever you are listening
+on. The whole path is the thing under test, so the test has to drive one
+channel at a time.
+
+`cd_tone_fill_i2s_ch()` takes a channel mask and fills the unselected channel
+with digital silence. The phase still advances once per frame whatever the
+mask, so muting a channel does not detune the one that is left -- a property
+the host test asserts, along with the one that stops the test passing
+vacuously: a selected channel must actually carry signal somewhere in the
+block, or a filler that wrote silence everywhere would satisfy the
+word-by-word comparison perfectly.
+
+`cd_tone_fill_i2s()` is now a wrapper on `CD_TONE_CH_BOTH`, so every existing
+caller and test is unchanged.
+
+In `i2s_test`: `chan <left|right|both>`.
+
+That change also exposed a latent bug in the console parser. `word_is()` did
+not skip leading whitespace, while `next_u32()` did -- so a command with a
+keyword argument rather than a numeric one could never have worked: after
+`chan`, the cursor sits on the space before `left`. No existing command took
+a second keyword, so nothing had tripped over it.
+
+### The test
+
+| Step | Expected |
+|---|---|
+| `chan left` | tone in the **left** ear only |
+| `chan right` | tone in the **right** ear only |
+
+If they are the other way round, the swap is real and the fix is in the PIO
+word order or the LRCLK phase. If one is silent, that is a wiring or DAC
+fault, not an ordering one.

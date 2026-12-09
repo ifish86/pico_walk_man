@@ -1,4 +1,5 @@
 /* Host tests for cd_tone: the M4 test-tone generator. */
+#include <stdbool.h>
 #include <math.h>
 #include <string.h>
 
@@ -228,6 +229,40 @@ static void test_fill_i2s(void) {
     CHECK_EQ(t.phase, phase_after);
 }
 
+static void test_fill_i2s_channels(void) {
+    /* One channel at a time, which is the only fill that can detect a swap. */
+    static const unsigned masks[] = { CD_TONE_CH_LEFT, CD_TONE_CH_RIGHT,
+                                      CD_TONE_CH_BOTH, 0u };
+    for (unsigned m = 0; m < 4u; m++) {
+        unsigned mask = masks[m];
+        cd_tone_t t, ref;
+        cd_tone_init(&t, FS, 1000u, CD_TONE_AMP_FULL);
+        cd_tone_init(&ref, FS, 1000u, CD_TONE_AMP_FULL);
+
+        static uint32_t words[CD_WORDS_PER_SECTOR];
+        memset(words, 0xaa, sizeof(words));
+        cd_tone_fill_i2s_ch(&t, words, CD_FRAMES_PER_SECTOR, mask);
+
+        bool saw_left = false, saw_right = false;
+        for (uint32_t i = 0; i < CD_FRAMES_PER_SECTOR; i++) {
+            uint32_t want = (uint32_t)(uint16_t)cd_tone_next(&ref) << 16;
+            CHECK_EQ(words[i * 2u],      (mask & CD_TONE_CH_LEFT)  ? want : 0u);
+            CHECK_EQ(words[i * 2u + 1u], (mask & CD_TONE_CH_RIGHT) ? want : 0u);
+            if (words[i * 2u] != 0u)      { saw_left = true; }
+            if (words[i * 2u + 1u] != 0u) { saw_right = true; }
+        }
+
+        /* A selected channel must actually carry signal, or the test above
+         * would pass just as well on a filler that wrote silence everywhere. */
+        CHECK_EQ(saw_left,  (mask & CD_TONE_CH_LEFT)  != 0u);
+        CHECK_EQ(saw_right, (mask & CD_TONE_CH_RIGHT) != 0u);
+
+        /* The phase advances once per frame whatever the mask: muting a
+         * channel must not detune the one that is left. */
+        CHECK_EQ(t.phase, cd_tone_phase_inc(FS, 1000u) * CD_FRAMES_PER_SECTOR);
+    }
+}
+
 static void test_negative_samples_are_not_sign_extended(void) {
     /* The cast through uint16_t matters: a negative sample must land in the
      * top 16 bits with zeros below, not sign-extend into them. */
@@ -252,6 +287,7 @@ int main(void) {
     test_amplitude();
     test_retune_keeps_phase();
     test_fill_i2s();
+    test_fill_i2s_channels();
     test_negative_samples_are_not_sign_extended();
     TEST_REPORT("cd_tone");
 }

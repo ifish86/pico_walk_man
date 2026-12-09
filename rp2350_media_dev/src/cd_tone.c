@@ -85,10 +85,17 @@ int16_t cd_tone_next(cd_tone_t *t) {
     return (int16_t)((v * t->amp) / CD_TONE_AMP_FULL);
 }
 
-void cd_tone_fill_i2s(cd_tone_t *t, uint32_t *out, size_t frames) {
+void cd_tone_fill_i2s_ch(cd_tone_t *t, uint32_t *out, size_t frames,
+                         unsigned mask) {
     for (size_t i = 0; i < frames; i++) {
+        /* Advance the phase once per frame whatever the mask, so a muted
+         * channel does not detune the other one. */
         uint32_t s = (uint32_t)(uint16_t)cd_tone_next(t) << 16;
-        out[i * CD_WORDS_PER_FRAME]      = s; /* left */
-        out[i * CD_WORDS_PER_FRAME + 1u] = s; /* right */
+        out[i * CD_WORDS_PER_FRAME]      = (mask & CD_TONE_CH_LEFT) ? s : 0u;
+        out[i * CD_WORDS_PER_FRAME + 1u] = (mask & CD_TONE_CH_RIGHT) ? s : 0u;
     }
+}
+
+void cd_tone_fill_i2s(cd_tone_t *t, uint32_t *out, size_t frames) {
+    cd_tone_fill_i2s_ch(t, out, frames, CD_TONE_CH_BOTH);
 }
