@@ -3418,3 +3418,97 @@ exactly the kind of thing that should not be invisible.
 
 The last row is the one to watch. The restart is for a wedged controller, not
 for a missing disc, and the common case must not reach it.
+
+## M8 hardware: the idle-eject path on the current build
+
+Eject at `track 1 00:17` with the drive idle, then the tray closed again
+during the play-out.
+
+### The position readout fix works
+
+```
+play: disc removed; playing out the 2847 sectors already buffered (37 s)
+playing: track 1 00:19/04:34  ring 77%  drive idle  underruns 0/0/0
+...
+playing: track 1 00:53/04:34  ring 4%   drive idle  underruns 0/0/0
+play: buffer played out
+```
+
+`track 1 00:19` through `00:53`, where this run previously showed
+`track 0 00:00/00:00` for the whole 37 seconds. The span's own TOC copy
+carries the position after `disc_toc()` has gone.
+
+### The restart did not fire, which is the result that mattered
+
+`0 submits refused`, no `usb: restarting the host stack` line. The idle eject
+was caught by the TUR poll and handled by the clean path, exactly as before
+the restart existed. The sledgehammer stayed in the cupboard, which was the
+one row flagged as a possible regression.
+
+Report: 4128 sectors, 258 commands x 16 exactly, **0 underruns**, 20% duty,
+`epx 1 conflicts` (the usual one at startup).
+
+### An unplanned result that is better than the test asked for
+
+The tray was closed while the buffer was still draining, and the drive spun
+up, reported `UNIT ATTENTION -> medium changed`, and **re-read the whole TOC
+while playback continued** -- ten tracks of READ TOC traffic, concurrent with
+the consumer draining the ring, and `underruns 0` throughout. Nothing was
+designed for that case; it falls out of the producer being done and the
+consumer not caring where its sectors came from.
+
+It also exercised `pos_toc()` in its interesting state: a *valid* `disc_toc()`
+alongside a live `span_toc`. The display kept using the span's copy, which is
+correct -- the sectors in the ring came from the disc that was ejected. The
+same disc went back in here so the two agree, but had it been a different one
+the readout would still have described the audio actually playing.
+
+### The four detach messages are the power problem, not a bug
+
+```
+usb: device detached at address 1
+usb: device detached at address 1
+usb: device detached at address 1
+usb: device detached at address 1
+reset     : power-on  (CHIP_RESET 00010000)
+```
+
+Note what is *absent*: no `usb: drive gone; waiting for another`, and no
+`usb: device attached` either. That line is gated on
+`ev->daddr == drive_daddr`, so `drive_daddr` was 0 every time -- the device
+reached SET ADDRESS (which is what sets `dev->connected` and so fires
+`tuh_umount_cb`) and never got as far as the MSC mount.
+
+Four failed enumerations followed by a power-on reset is the signature of
+section 9's known hardware issue: the drive pulls over 1 A at spin-up on a
+bodged supply with no series element. The firmware reported each partial
+enumeration honestly and never claimed a drive it did not have, which is the
+`drive_daddr` guard doing its job.
+
+### M8 against its criterion
+
+> Survives disc eject, drive unplug and replug, an unreadable sector, and an
+> empty drive without a reset or a hang
+
+| Requirement | State |
+|---|---|
+| disc eject | **met**, by both roads: TUR poll when idle, submit watchdog when mid-read |
+| drive unplug and replug | **met** |
+| empty drive | **met** |
+| an unreadable sector | **not met** -- needs a deliberately damaged disc |
+
+Still unverified on this build: the restart itself, which needs an eject timed
+into a read burst.
+
+### Worth considering, not built
+
+The disc was back and ready about 15 seconds before the buffer ran out, and
+the span could have simply resumed -- same disc, same LBAs, the producer
+cursor still where it stopped. A tray bump would become a non-event rather
+than something you have to restart by hand, which is about as Discman-like as
+this project gets.
+
+The identity check it needs is already paid for: compare the returning TOC
+against `span_toc` and resume only if they are identical. That is a pure
+comparison of two structs the project already owns, host-testable, and
+strictly safer than trusting `medium changed` not to mean a different disc.
