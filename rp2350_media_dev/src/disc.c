@@ -524,6 +524,40 @@ static bool scsi_complete_cb(uint8_t daddr, tuh_msc_complete_data_t const *cb_da
     return true;
 }
 
+/* --- Recovering a wedged host controller --- */
+
+static bool        restart_pending;
+static const char *restart_why;
+static uint32_t    restart_count;
+
+void disc_request_restart(const char *why) {
+    if (restart_pending) {
+        return; /* already asked; the first reason is the useful one */
+    }
+    restart_pending = true;
+    restart_why = why;
+}
+
+uint32_t disc_restarts(void) { return restart_count; }
+
+static void do_restart(void) {
+    restart_pending = false;
+    restart_count++;
+    printf("usb: restarting the host stack (%s)\n",
+           restart_why ? restart_why : "requested");
+    restart_why = NULL;
+
+    /* Drops every device, which fires tuh_umount_cb() -> EV_DETACH, so the
+     * state machine below tears down exactly as it does for a real unplug.
+     * hcd_init() inside tuh_init() hands EPX back to control. */
+    tuh_deinit(0);
+    if (!tuh_init(0)) {
+        printf("usb: FATAL tuh_init() failed after a restart\n");
+        return;
+    }
+    printf("usb: host restarted; waiting for the drive to re-enumerate\n");
+}
+
 /* --- Public API --- */
 
 void disc_init(void) {
@@ -539,6 +573,12 @@ void disc_init(void) {
 }
 
 void disc_task(void) {
+    /* Before tuh_task(), never from inside it: tuh_deinit() deletes the queue
+     * and mutex that tuh_task() is standing on. */
+    if (restart_pending) {
+        do_restart();
+    }
+
     tuh_task();
 
     disc_event_t ev;

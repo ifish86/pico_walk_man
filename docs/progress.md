@@ -3339,7 +3339,7 @@ keyword argument rather than a numeric one could never have worked: after
 `chan`, the cursor sits on the space before `left`. No existing command took
 a second keyword, so nothing had tripped over it.
 
-### The test
+### The test -- built, deliberately not run
 
 | Step | Expected |
 |---|---|
@@ -3349,3 +3349,72 @@ a second keyword, so nothing had tripped over it.
 If they are the other way round, the swap is real and the fix is in the PIO
 word order or the LRCLK phase. If one is silent, that is a wiring or DAC
 fault, not an ordering one.
+
+**Skipped by decision, 2026-12-08.** The command is in the firmware and the
+host tests cover the filler, so this costs two console commands whenever it is
+wanted. Until then the project's position on channel ordering is honest but
+unchanged: **unproven, not verified.** Nothing downstream depends on it, and a
+swap would be inaudible on most material, which is exactly why it is worth
+knowing that nobody has checked.
+
+## M8: recovering the wedge from our own code
+
+The wedge survived the span. Three `play` commands after it each refused in
+2.045 s, and only a physical replug cleared it -- which confirmed where the
+problem lives, since nothing about the drive or the disc had changed.
+
+Giving up ends the *span*. It does nothing about the *controller*, and those
+are different objects.
+
+### The route taken, and why
+
+| Option | Cost |
+|---|---|
+| implement `hcd_edpt_abort_xfer()` | a change to the vendored HCD |
+| `tuh_deinit(0)` then `tuh_init(0)` | a re-enumeration, about a second |
+
+`external/tinyusb_epx/README.md` already decided this: *work around when you
+can, vendor when you cannot.* The restart needs no change to the vendored file
+at all, and it is a software replug in a precise sense -- `tuh_deinit()` calls
+`process_removing_device()`, which fires the `tuh_umount_cb()` disc.c already
+handles, and `hcd_init()` sets `epx_owner = &epx`. The physical replug having
+worked is direct evidence that this teardown is sufficient.
+
+The abort's only advantage is keeping a span alive through a transient stall
+with the disc still in the drive, and that has never once been observed. Every
+wedge so far was caused by the disc leaving, which ends the span regardless.
+So the abort would buy a case that may not exist, at the price of more
+divergence in the file we are trying to keep thin. It stays a stub, and the
+reasoning is recorded so a future transient stall can reopen it.
+
+### Two decisions inside the implementation
+
+**The request comes from play.c, not from disc.c's timeout.** A timeout alone
+is not evidence of a wedge -- a slow command can time out with the controller
+perfectly healthy, and tearing down the stack for that would be a cure far
+worse than the disease. The evidence is "nothing accepted for 2 s while the
+policy wants to read", and `play.c`'s submit watchdog is the only code that
+knows it. `disc_request_restart()` takes the reason as a string so the log
+says which caller asked.
+
+**It is deferred, not immediate.** `tuh_deinit()` destroys the queue and mutex
+that `tuh_task()` stands on, and the request arrives from inside a completion
+callback. So it sets a flag, and `disc_task()` acts on it at the top of the
+next iteration, before `tuh_task()`.
+
+`disc_restarts()` is in the playback report when non-zero. Expected to be 0:
+any other number means the controller wedged and was recovered, which is
+exactly the kind of thing that should not be invisible.
+
+### What hardware has to settle
+
+| Check | Expected |
+|---|---|
+| eject during a read burst | 5 s timeout, `usb: restarting the host stack (bulk endpoint wedged)` |
+| then, without touching anything | the drive re-enumerates by itself, `usb: drive responding at address N` |
+| close the tray, `play` | a fresh TOC and playback, with no replug |
+| the report afterwards | `1 host stack restart(s)` |
+| a normal eject while idle | **no restart at all** -- the TUR path still handles it, and a restart there would be a regression |
+
+The last row is the one to watch. The restart is for a wedged controller, not
+for a missing disc, and the common case must not reach it.

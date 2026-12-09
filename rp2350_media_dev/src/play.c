@@ -676,6 +676,10 @@ static void report_playback(const char *why) {
            (unsigned long)cd_ring_usable(),
            (unsigned long)((uint64_t)cd_ring_usable() * water_low_pct / 100u),
            (unsigned long)((uint64_t)cd_ring_usable() * water_high_pct / 100u));
+    if (disc_restarts() > 0) {
+        printf("  usb           %lu host stack restart(s) to clear a wedge\n",
+               (unsigned long)disc_restarts());
+    }
 #if MEDIA_TINYUSB_EPX_BULK
     printf("  epx           %lu conflicts, %lu stale avail\n",
            (unsigned long)hcd_rp2040_epx_conflicts,
@@ -1040,6 +1044,20 @@ static void play_task(void) {
                      (unsigned long)stat_submit_fails);
 #endif
         producer_give_up("usb stack not accepting commands", now);
+
+        /*
+         * And ask for the host stack to be restarted, because giving up only
+         * ends the span -- it does nothing about the controller. Without this
+         * the wedge outlived the span: three later `play` commands each
+         * refused in 2 s, and only a physical replug cleared it.
+         *
+         * Requested here rather than from disc.c's own 5 s timeout, because a
+         * timeout alone is not evidence of a wedge; a slow command can time
+         * out with the controller perfectly healthy. "Nothing accepted for
+         * 2 s while the policy wants to read" is the evidence, and this is
+         * the only place that knows it.
+         */
+        disc_request_restart("bulk endpoint wedged");
     }
 
     /*

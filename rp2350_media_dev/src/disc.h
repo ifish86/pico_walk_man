@@ -73,4 +73,38 @@ bool disc_polling(void);
 /* Force the cached TOC to be re-read on the next poll. */
 void disc_invalidate_toc(void);
 
+/*
+ * Ask for the USB host stack to be torn down and restarted, which is the only
+ * way this firmware can clear a wedged host controller from its own code.
+ *
+ * Why it is needed: EPX is one register set shared by control and every bulk
+ * endpoint, and a transfer abandoned on it (a drive that stops answering
+ * mid-read, which is what an eject during a read burst produces) leaves
+ * `epx_owner->active` set forever. Only a completion clears that -- impossible
+ * for a transfer nobody will finish -- or hcd_device_close(), which runs on a
+ * physical detach. hcd_edpt_abort_xfer() is a `// TODO not implemented yet`
+ * stub in the port, upstream and in our copy.
+ *
+ * tuh_deinit() then tuh_init() is a software replug, in a precise sense:
+ * tuh_deinit() calls process_removing_device(), which fires the
+ * tuh_umount_cb() this file already handles, and hcd_init() sets
+ * `epx_owner = &epx`. It was chosen over implementing the abort because it
+ * needs no change to the vendored HCD -- external/tinyusb_epx/README.md: work
+ * around when you can, vendor when you cannot. The abort's only advantage is
+ * keeping a span alive through a transient stall with the disc still present,
+ * which has never once been observed; every wedge so far was caused by the
+ * disc leaving, which ends the span anyway.
+ *
+ * Deferred rather than immediate, because tuh_deinit() destroys the queue and
+ * mutex tuh_task() stands on, and the request usually arrives from inside a
+ * completion callback. disc_task() performs it before calling tuh_task().
+ *
+ * `why` is logged. A second request before the first is served is ignored.
+ */
+void disc_request_restart(const char *why);
+
+/* Host-stack restarts since boot. Expected to be 0: a non-zero count means
+ * the controller wedged and was recovered. */
+uint32_t disc_restarts(void);
+
 #endif
