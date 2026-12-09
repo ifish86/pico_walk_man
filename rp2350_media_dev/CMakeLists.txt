@@ -119,6 +119,7 @@ set(CD_PURE_SOURCES
     src/cd_player.c
     src/ssd1306_fb.c
     src/ui.c
+    src/cd_text.c
 )
 
 # ---- M0: PSRAM fill / verify / throughput -------------------------------

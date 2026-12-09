@@ -69,6 +69,7 @@
 #include "cd_cdb.h"
 #include "cd_msf.h"
 #include "cd_player.h"
+#include "cd_text.h"
 #include "cd_read.h"
 #include "cd_ring.h"
 #include "cd_toc.h"
@@ -1290,26 +1291,13 @@ static bool cdtext_issue(uint16_t want, disc_done_fn done) {
                        (void *)(uintptr_t)want);
 }
 
-static void cdtext_body_done(bool ok, uint8_t csw, uint32_t residue, void *ctx) {
-    uint32_t want = (uint32_t)(uintptr_t)ctx;
-    if (!ok) {
-        ASYNC_PRINTF("cdtext: the %lu-byte read failed (CSW %u)\n",
-                     (unsigned long)want, csw);
-        return;
-    }
-    uint32_t got = (residue < want) ? (want - residue) : 0u;
-    if (got < 4u + 18u) {
-        ASYNC_PRINTF("cdtext: only %lu bytes came back; no packs\n",
-                     (unsigned long)got);
-        return;
-    }
+/* The decoded strings, kept for the display to use. ~2 kB. */
+static cd_text_t disc_text;
+static bool      cdtext_raw;
 
-    uint32_t packs = (got - 4u) / 18u;
-    ASYNC_PRINTF("cdtext: %lu bytes, %lu packs\n",
-                 (unsigned long)got, (unsigned long)packs);
-
-    for (uint32_t i = 0; i < packs; i++) {
-        const uint8_t *q = &cdtext_buf[4u + i * 18u];
+static void cdtext_print_packs(const uint8_t *packs, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *q = &packs[i * CD_TEXT_PACK_BYTES];
         char text[13];
         for (uint32_t c = 0; c < 12u; c++) {
             uint8_t ch = q[4u + c];
@@ -1320,10 +1308,73 @@ static void cdtext_body_done(bool ok, uint8_t csw, uint32_t residue, void *ctx) 
                                               ? (char)ch : '?');
         }
         text[12] = '\0';
-        ASYNC_PRINTF("  %3lu  %02x %-10s trk %2u seq %3u blk %02x  |%s|\n",
+        ASYNC_PRINTF("  %3lu  %02x %-10s trk %2u seq %3u blk %02x %s |%s|\n",
                      (unsigned long)i, q[0], cdtext_pack_name(q[0]), q[1],
-                     q[2], q[3], text);
+                     q[2], q[3],
+                     cd_text_pack_crc_ok(q) ? "ok " : "CRC", text);
     }
+}
+
+static void cdtext_body_done(bool ok, uint8_t csw, uint32_t residue, void *ctx) {
+    uint32_t want = (uint32_t)(uintptr_t)ctx;
+    if (!ok) {
+        ASYNC_PRINTF("cdtext: the %lu-byte read failed (CSW %u)\n",
+                     (unsigned long)want, csw);
+        return;
+    }
+    uint32_t got = (residue < want) ? (want - residue) : 0u;
+
+    size_t payload = cd_text_payload_bytes(cdtext_buf, got);
+    if (payload == 0u) {
+        ASYNC_PRINTF("cdtext: %lu bytes back, no usable packs\n",
+                     (unsigned long)got);
+        return;
+    }
+    const uint8_t *packs = &cdtext_buf[CD_TEXT_HEADER_BYTES];
+    uint32_t count = (uint32_t)(payload / CD_TEXT_PACK_BYTES);
+
+    ASYNC_PRINTF("cdtext: %lu bytes, %lu packs\n",
+                 (unsigned long)got, (unsigned long)count);
+    if (cdtext_raw) {
+        cdtext_print_packs(packs, count);
+    }
+
+    cd_text_init(&disc_text);
+    if (!cd_text_parse(&disc_text, packs, payload, 0 /* block 0 */)) {
+        ASYNC_PRINTF("cdtext: packs present but nothing decoded in block 0\n");
+        return;
+    }
+
+    ASYNC_PRINTF("\n--- CD-Text (%s, %s) ---\n",
+                 cd_text_language_str(disc_text.language),
+                 cd_text_charset_str(disc_text.charset));
+    ASYNC_PRINTF("  disc      %s\n", cd_text_disc_title(&disc_text));
+    const char *dp = cd_text_disc_performer(&disc_text);
+    if (dp[0] != '\0') {
+        ASYNC_PRINTF("            %s\n", dp);
+    }
+
+    const cd_toc_t *toc = disc_toc();
+    uint8_t last = toc ? toc->last_track : disc_text.last_track;
+    for (uint8_t tr = 1; tr <= last && tr < CD_TEXT_MAX_TRACKS; tr++) {
+        const char *ti = cd_text_track_title(&disc_text, tr);
+        const char *pe = cd_text_track_performer(&disc_text, tr);
+        if (ti[0] == '\0' && pe[0] == '\0') {
+            continue;
+        }
+        ASYNC_PRINTF("  track %2u  %s%s%s\n", tr, ti,
+                     (pe[0] != '\0') ? " -- " : "", pe);
+    }
+
+    if (disc_text.bad_crc > 0u || disc_text.truncated > 0u ||
+        disc_text.arena_full) {
+        /* Worth saying out loud: a dropped pack corrupts the stream around
+         * it, so this is "the text may be wrong", not "slightly short". */
+        ASYNC_PRINTF("  warning   %u bad CRC, %u truncated%s\n",
+                     disc_text.bad_crc, disc_text.truncated,
+                     disc_text.arena_full ? ", arena full" : "");
+    }
+    ASYNC_PRINTF("\n");
 }
 
 static void cdtext_header_done(bool ok, uint8_t csw, uint32_t residue, void *ctx) {
@@ -1363,7 +1414,8 @@ static void cdtext_header_done(bool ok, uint8_t csw, uint32_t residue, void *ctx
                  (unsigned long)total);
 }
 
-static void cmd_cdtext(void) {
+static void cmd_cdtext(bool raw) {
+    cdtext_raw = raw;
     if (state != ST_STOPPED) {
         printf("cdtext: stop playback first; this needs the command slot\n");
         return;
@@ -1420,7 +1472,7 @@ static void cmd_help(void) {
         "  stall <seconds>   stop reading, to prove the buffer carries playback\n"
         "  mon               toggle the periodic status line\n"
         "  screen            print what the OLED is showing, as text\n"
-        "  cdtext            probe the disc for CD-Text (lead-in)\n\n",
+        "  cdtext [raw]      read CD-Text; `raw` also lists the packs\n\n",
         (unsigned)CD_PLAYER_RESTART_SECONDS,
         (unsigned)CD_READ_MAX_SECTORS_PER_CMD,
         (unsigned)CD_RING_LOW_WATERMARK_PCT,
@@ -1450,6 +1502,13 @@ static bool next_u32(const char **p, uint32_t *out) {
 
 static bool word_is(const char **p, const char *word) {
     const char *s = *p;
+    /* Skip leading whitespace, as next_u32() does. Without this a second
+     * keyword on a line never matches: after "cdtext" the cursor sits on the
+     * space before "raw". The same bug was in i2s_test.c; no command took a
+     * keyword argument until now, so nothing had tripped over it. */
+    while (*s == ' ' || *s == '\t') {
+        s++;
+    }
     size_t n = strlen(word);
     if (strncmp(s, word, n) != 0) {
         return false;
@@ -1571,7 +1630,7 @@ static void run_line(void) {
     } else if (word_is(&p, "screen")) {
         cmd_screen();
     } else if (word_is(&p, "cdtext")) {
-        cmd_cdtext();
+        cmd_cdtext(word_is(&p, "raw"));
     } else if (word_is(&p, "mon")) {
         monitor = !monitor;
         printf("mon: %s\n", monitor ? "on" : "off");

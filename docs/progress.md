@@ -3801,3 +3801,107 @@ disc: present and ready
 
 Detach, attach, enumerate, TOC, and `play 1` worked. No human action at any
 point.
+
+## CD-Text decoded, and what the capture proved
+
+The two-step read works. 418 bytes, 23 packs, and the numbers are exact:
+
+| | bytes | packs |
+|---|---|---|
+| 12 title items (disc + 11 tracks), NUL-terminated | 120 | 10 |
+| 12 performer items | 120 | 10 |
+| SIZE_INFO | 36 | 3 |
+| | **276** | **23** |
+
+23 x 18 = 414, plus the 4-byte header = **418**, which is what the drive
+returned. The 4-byte-header-plus-18-byte-pack model is now arithmetic, not an
+assumption.
+
+### The trap, visible in one line of the capture
+
+```
+pack 2:  80 TITLE  trk 1  seq 2  blk 0b  |e.Mein Teil.|
+```
+
+The leading `e` finishes track 1's `Reise, Reise`; then `Mein Teil` is
+track 2's -- in a pack whose ID2 says **1**. Text items for a pack type form
+one NUL-separated stream that runs straight through pack boundaries, and ID2
+names only where a pack *starts*. A decoder that attributed a pack's text to
+its ID2 would mislabel almost every title on this disc.
+
+`blk 0b` confirms the other half: block 0, character position 11, and `e` is
+indeed index 11 of a twelve-character title. The character position is
+redundant for a forward parse, so the decoder tracks the item boundary itself
+and keeps ID2 for resynchronising.
+
+### SIZE_INFO, read without a hex dump
+
+The three 0x8f packs printed as `.??.??......`, `.......??...`,
+`....?.......`, with `.` for NUL and `?` for non-printable. That is enough to
+confirm the whole layout:
+
+| byte | value | meaning |
+|---|---|---|
+| 0 | 0x00 | character code: ISO 8859-1 / ASCII |
+| 1, 2 | 0x01, 0x0b | first and last track: 1 and 11 |
+| 3 | 0x00 | copyright |
+| 4, 5 | 0x0a, 0x0a | ten title packs, ten performer packs |
+| 19 | 0x03 | three size packs |
+| 20 | 0x16 | last sequence number: 22 |
+| 28 | 0x09 | EBU language code: English |
+
+Every one of those matches the disc, and byte 28 independently reproduces the
+`Language 0 'English'` that `cd-info` reported. A printable-shape dump turned
+out to carry more than it looked like it did.
+
+### The decoder
+
+`cd_text.c` is pure and host-tested. Design decisions worth keeping:
+
+**One arena, not an array of strings.** 99 tracks x 2 fields x 161 bytes is
+31 kB to hold the 228 bytes this disc uses. Items live NUL-terminated in a
+1.5 kB arena and are referenced by offset, with **offset 0 reserved as the
+empty string** -- so "absent" needs no separate flag and every accessor can
+return a usable `const char *` rather than NULL.
+
+**A bad CRC drops the pack, and the count is reported.** A dropped pack
+corrupts the stream either side of it, so `bad_crc` non-zero means the text
+may be *wrong*, not merely short. The test asserts exactly that: spoiling the
+pack holding `Dalai Lama` loses track 3's title entirely and leaves track 4
+reading `eine Lust` -- and tracks 5 to 11 intact, because ID2 resynchronises
+the stream. Without the resync one bad pack would shift every later title by a
+track.
+
+**A zero CRC is accepted.** Some pressings never computed one, and rejecting
+them would throw away text that is otherwise perfectly good.
+
+**First writer wins** on each item, because a one-byte item is usually the
+0x09 "same as the previous track" convention rather than a real title.
+
+### The tests, and why the fixture is not circular
+
+`test_cd_text.c` builds the packs for this disc with an encoder that computes
+ID2 the way a pressing plant does -- the track whose item the pack starts in.
+A fixture that set ID2 per pack contents would have hidden the very bug it
+exists to catch, so the test asserts the encoder reproduces the captured
+pack 2 byte for byte before testing any decoding.
+
+The expected strings are the ones `cd-info` printed, read independently
+through the same drive on a PC, so they are not this decoder's own output
+written down and called a test.
+
+118 checks. Two of the first six failures were in the fixture, not the code,
+and both were worth having: the encoder was not padding its final partial
+pack, and the language code is an array indexed **by block**, so a disc whose
+text lives in block 1 declares its language at byte 29 rather than 28.
+
+Also fixed: `word_is()` in `play.c` had the same missing whitespace skip that
+`i2s_test.c` did, found the moment `cdtext raw` became the first command in
+that firmware to take a keyword argument.
+
+### Next
+
+The strings are kept in `disc_text` for the display. 128 px at 5x7 gives 21
+characters, and the longest title here is `Stein um Stein` at 14 -- so most of
+this disc fits without scrolling, which was not obvious before there was a
+real disc to measure.
