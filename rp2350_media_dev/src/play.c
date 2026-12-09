@@ -961,12 +961,37 @@ static void play_task(void) {
         return;
     }
 
-    if (!disc_present()) {
-        transport_stop("drive gone");
-        return;
-    }
-
     uint32_t now = to_ms_since_boot(get_absolute_time());
+
+    /*
+     * The drive going away stops the producer. It does not stop playback.
+     *
+     * This used to be transport_stop("drive gone"), which threw the ring away
+     * the instant the device went. That was always wrong -- the sectors in the
+     * ring are in RAM and have nothing further to do with the drive -- but the
+     * restart made it actively self-defeating: the submit watchdog promises
+     * "playing out the 2328 sectors already buffered (31 s)", then asks for
+     * the host stack to be restarted, and the restart's own
+     * process_removing_device() arrives here as a detach and discards the
+     * 31 seconds the message just promised. 2326 good sectors were dropped
+     * unplayed.
+     *
+     * Treating it as a give-up means every way of losing the disc or the
+     * drive -- tray open, bulk endpoint wedged, cable pulled, stack restarted
+     * -- now does the same thing: the producer stops, the consumer finishes
+     * what is already buffered, and the span ends through the one path with
+     * the cause named. It also means the self-inflicted detach needs no
+     * special case, which is better than teaching this code to recognise it.
+     *
+     * Note this changes behaviour for a *physical* unplug too, which M8's
+     * test 3 recorded as an immediate stop. Up to 44 s of music now plays on
+     * after the cable is pulled. That is the anti-skip buffer doing exactly
+     * what it exists for, and discarding audio already paid for would be the
+     * stranger choice.
+     */
+    if (!disc_present()) {
+        producer_give_up("drive gone", now);
+    }
 
     /* Checked unconditionally, so a stall still expires once the span has
      * been read out and the producer has stopped asking. */

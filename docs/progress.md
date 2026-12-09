@@ -3512,3 +3512,91 @@ The identity check it needs is already paid for: compare the returning TOC
 against `span_toc` and resume only if they are identical. That is a pure
 comparison of two structs the project already owns, host-testable, and
 strictly safer than trusting `medium changed` not to mean a different disc.
+
+## M8 hardware: the restart clears the wedge
+
+Eject timed into a read burst, on the build with the restart.
+
+```
+playing: track 3 00:15/04:05  ring 67%  drive BLOCKED  underruns 0/0/0
+play: no command accepted for 2000 ms after 84968 refusals;
+      epx held by ep 81, wanted by ep 02
+play: usb stack not accepting commands; playing out the 2328 sectors (31 s)
+usb: restarting the host stack (bulk endpoint wedged)
+usb: host restarted; waiting for the drive to re-enumerate
+...
+usb: drive responding at address 1
+disc: sense 02/3a/02  NOT READY -> tray open
+```
+
+**It works.** The drive re-enumerated by itself, reported the open tray through
+the normal sense path, and was ready to use again -- no replug, no reset. The
+report says `usb 1 host stack restart(s) to clear a wedge` and
+`epx 0 conflicts`, the latter because `hcd_init()` zeroes the counter, which is
+itself confirmation that the controller was re-initialised rather than nursed.
+
+That settles the last design question: **`hcd_edpt_abort_xfer()` does not need
+writing.** The wedge is recoverable from our own code, the vendored HCD is
+unchanged, and the stub's reasoning is recorded if a transient stall ever
+turns up to justify it.
+
+### But the recovery ate the play-out
+
+```
+play: usb stack not accepting commands; playing out the 2328 sectors (31 s)
+usb: device detached at address 1
+usb: drive gone; waiting for another
+play: stopped (drive gone)
+  played 00:15 of audio (1162 sectors)
+  ring   pushed 3488
+```
+
+3488 pushed, 1162 played. **2326 good sectors -- 31 seconds of music -- were
+discarded one line after the firmware promised to play them.**
+
+The cause is in `play_task()`:
+
+```c
+if (!disc_present()) {
+    transport_stop("drive gone");
+    return;
+}
+```
+
+`tuh_deinit()` calls `process_removing_device()`, so the restart's teardown is
+a detach, indistinguishable from a real one. The watchdog gave up, asked for
+the restart, and the restart destroyed what the give-up had just saved.
+
+This was always wrong, not only in combination with the restart: the sectors
+in the ring are in RAM and have nothing further to do with the drive. So a
+detach is now a give-up:
+
+```c
+if (!disc_present()) {
+    producer_give_up("drive gone", now);
+}
+```
+
+Every way of losing the disc or the drive -- tray open, endpoint wedged, cable
+pulled, stack restarted -- now does the same thing: the producer stops, the
+consumer finishes what is buffered, and the span ends through the one path
+with the cause named. The self-inflicted detach needs no special case, which
+is better than teaching this code to recognise its own footprints.
+
+**This changes a recorded result.** M8's test 3 noted a physical unplug as an
+immediate stop. Up to 44 s of music now plays on after the cable is pulled.
+That is the anti-skip buffer doing precisely what it exists for; throwing away
+audio already paid for was the stranger behaviour, and it only looked
+reasonable because nothing had yet made the cost visible.
+
+### M8 against its criterion
+
+| Requirement | State |
+|---|---|
+| disc eject | **met**, both roads |
+| drive unplug and replug | **met** |
+| empty drive | **met** |
+| a wedged controller, no reset | **met** -- recovers itself |
+| an unreadable sector | **not met** -- needs a damaged disc |
+
+One criterion left, and it needs a disc nobody minds losing.
