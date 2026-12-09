@@ -1233,6 +1233,117 @@ static void cmd_status(void) {
  * holds at least 23 s of audio at the low watermark, so 370 ms of not reading
  * the drive costs 28 sectors of headroom out of 1749.
  */
+/*
+ * CD-Text probe: READ TOC/PMA/ATIP with format 5, hexdumped.
+ *
+ * Deliberately not a parser. Not every disc carries CD-Text, so the first
+ * question is whether this one does, and that is one command rather than the
+ * pack reassembly, CRC checking and multi-block string handling a real
+ * implementation needs. If the answer here is "0 packs", none of that work
+ * would have had anything to run on.
+ *
+ * The reply is a 4-byte header -- a big-endian length, then two reserved
+ * bytes -- followed by an integral number of 18-byte packs (MMC-3 Annex J).
+ * The length field excludes its own two bytes, so the payload is len - 2.
+ *
+ * A real implementation must read this in two steps: ask for 4 bytes, take
+ * the length, then ask for exactly that. The spec allows up to 3640 packs =
+ * 65,520 bytes, which is inside the 65,535-byte ceiling by 15 bytes, and
+ * msc_host.c truncates a larger request silently (see cd_read.h). A probe can
+ * cheat with a fixed allocation because a disc with more than 2 kB of
+ * CD-Text would still answer the question being asked.
+ */
+#define CDTEXT_PROBE_BYTES 2048u
+static uint8_t cdtext_buf[CDTEXT_PROBE_BYTES];
+
+static const char *cdtext_pack_name(uint8_t id1) {
+    switch (id1) {
+        case 0x80: return "TITLE";
+        case 0x81: return "PERFORMER";
+        case 0x82: return "SONGWRITER";
+        case 0x83: return "COMPOSER";
+        case 0x84: return "ARRANGER";
+        case 0x85: return "MESSAGE";
+        case 0x86: return "DISC ID";
+        case 0x87: return "GENRE";
+        case 0x88: return "TOC";
+        case 0x89: return "TOC2";
+        case 0x8d: return "CLOSED";
+        case 0x8e: return "UPC/ISRC";
+        case 0x8f: return "SIZE";
+        default:   return "?";
+    }
+}
+
+static void cdtext_done(bool ok, uint8_t csw, uint32_t residue, void *ctx) {
+    (void)ctx;
+    if (!ok) {
+        printf("cdtext: command failed (CSW %u); this drive or disc may have"
+               " no CD-Text\n", csw);
+        return;
+    }
+
+    uint32_t got = (residue < CDTEXT_PROBE_BYTES)
+                       ? (CDTEXT_PROBE_BYTES - residue) : 0u;
+    uint32_t len = ((uint32_t)cdtext_buf[0] << 8) | cdtext_buf[1];
+    printf("cdtext: %lu bytes returned, header length %lu\n",
+           (unsigned long)got, (unsigned long)len);
+
+    if (len < 2u || got < 4u) {
+        printf("cdtext: no CD-Text on this disc\n");
+        return;
+    }
+
+    /* The payload cannot exceed what the drive actually sent. */
+    uint32_t payload = len - 2u;
+    if (payload > got - 4u) {
+        payload = got - 4u;
+    }
+    uint32_t packs = payload / 18u;
+    printf("cdtext: %lu packs\n", (unsigned long)packs);
+    if (packs == 0u) {
+        return;
+    }
+
+    for (uint32_t i = 0; i < packs; i++) {
+        const uint8_t *q = &cdtext_buf[4u + i * 18u];
+        char text[13];
+        for (uint32_t c = 0; c < 12u; c++) {
+            uint8_t ch = q[4u + c];
+            /* A pack's 12 bytes are not a string: they can hold the tail of
+             * one, a NUL separator and the head of the next. Show the shape
+             * rather than pretending otherwise. */
+            text[c] = (ch == 0u) ? '.' : ((ch >= 0x20u && ch < 0x7fu)
+                                              ? (char)ch : '?');
+        }
+        text[12] = '\0';
+        printf("  %3lu  %02x %-10s trk %2u seq %3u blk %02x  |%s|\n",
+               (unsigned long)i, q[0], cdtext_pack_name(q[0]), q[1], q[2],
+               q[3], text);
+    }
+}
+
+static void cmd_cdtext(void) {
+    if (state != ST_STOPPED) {
+        printf("cdtext: stop playback first; this needs the command slot\n");
+        return;
+    }
+    if (!disc_present()) {
+        printf("cdtext: no drive\n");
+        return;
+    }
+    uint8_t cdb[16];
+    size_t n = cd_cdb_read_toc(cdb, CD_TOC_FORMAT_CD_TEXT, 0,
+                               (uint16_t)CDTEXT_PROBE_BYTES, false);
+    memset(cdtext_buf, 0, sizeof(cdtext_buf));
+    if (!disc_submit(cdb, n, cdtext_buf, CDTEXT_PROBE_BYTES,
+                     cdtext_done, NULL)) {
+        printf("cdtext: drive busy, try again\n");
+        return;
+    }
+    printf("cdtext: reading the lead-in...\n");
+}
+
 static void cmd_screen(void) {
     char row[SSD1306_WIDTH + 1];
     ui_status_t st;
@@ -1273,7 +1384,8 @@ static void cmd_help(void) {
         " (now %u, 0 = no limit)\n"
         "  stall <seconds>   stop reading, to prove the buffer carries playback\n"
         "  mon               toggle the periodic status line\n"
-        "  screen            print what the OLED is showing, as text\n\n",
+        "  screen            print what the OLED is showing, as text\n"
+        "  cdtext            probe the disc for CD-Text (lead-in)\n\n",
         (unsigned)CD_PLAYER_RESTART_SECONDS,
         (unsigned)CD_READ_MAX_SECTORS_PER_CMD,
         (unsigned)CD_RING_LOW_WATERMARK_PCT,
@@ -1423,6 +1535,8 @@ static void run_line(void) {
         }
     } else if (word_is(&p, "screen")) {
         cmd_screen();
+    } else if (word_is(&p, "cdtext")) {
+        cmd_cdtext();
     } else if (word_is(&p, "mon")) {
         monitor = !monitor;
         printf("mon: %s\n", monitor ? "on" : "off");

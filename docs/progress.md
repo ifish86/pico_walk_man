@@ -3651,3 +3651,55 @@ as thin as it was.
 M0 through M8 are done, two with a criterion waived (M4 superseded by a harder
 soak, M8 short of a damaged disc). What follows is the stretch list from
 section 8 of the proposal, starting with CD-Text.
+
+## CD-Text, step one: find out whether the disc has any
+
+The first stretch goal. No new CDB code was needed -- `CD_TOC_FORMAT_CD_TEXT`
+and a format argument to `cd_cdb_read_toc()` have been there since M1 -- so
+`cdtext` is one command that issues READ TOC/PMA/ATIP format 5 and shows what
+comes back.
+
+Deliberately not a parser. Not every disc carries CD-Text, and if this one
+does not then pack reassembly, CRC checking and multi-block string handling
+would have had nothing to run on. The question comes before the work.
+
+The reply is a 4-byte header -- a big-endian length, then two reserved bytes --
+followed by an integral number of 18-byte packs. The length excludes its own
+two bytes, so the payload is `len - 2` and the pack count is that over 18.
+
+The probe prints one line per pack: type, track reference, sequence, block
+byte, and the 12 payload bytes with NUL shown as `.` and non-printables as
+`?`. Those 12 bytes are **not** a string -- a pack can hold the tail of one
+title, a NUL, and the start of the next -- so showing the shape is more
+honest than printing them as text and inviting the wrong conclusion. Pack
+0x80 is a title, 0x81 a performer, and **track reference 0 means
+album-level**, so a disc title and a track title differ only in that byte.
+
+### Two things recorded now so the parser does not have to rediscover them
+
+The probe cheats on the allocation length, using a fixed 2048 bytes. A real
+implementation must read it in two steps: ask for 4 bytes, take the length,
+then ask for exactly that. The spec allows 3,640 packs = 65,520 bytes, which
+clears the 65,535-byte ceiling by **fifteen bytes** -- and above that ceiling
+`msc_host.c` truncates silently rather than failing, the same trap documented
+at the top of `cd_read.h`. A probe can cheat because a disc with more than
+2 kB of CD-Text still answers the question being asked.
+
+Second: the display is 21 characters wide (128 px, 5x7 plus spacing) and
+titles run to 160. So scroll or truncate, and since `ui.c` is pure, scroll
+position is a function of time and string length that can be host-tested like
+everything else there.
+
+### The test
+
+With a disc loaded and playback stopped: `cdtext`.
+
+| Result | Meaning |
+|---|---|
+| `no CD-Text on this disc` | this disc has none; try another before building a parser |
+| `N packs` and a list | it is there, and the pack types say what is worth showing |
+| `command failed (CSW ...)` | the drive does not support format 5 at all |
+
+The third outcome is the one that would end the feature rather than redirect
+it, and it is worth knowing which of the three applies before any parsing code
+exists.
