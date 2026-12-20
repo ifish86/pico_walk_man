@@ -153,6 +153,7 @@ static bool ev_pop(disc_event_t *out) {
 /* --- State, owned by the main loop --- */
 
 static uint8_t   drive_daddr;
+static uint8_t   attached_daddr; /* enumerated, not necessarily mass storage */
 static scsi_op_t in_flight = OP_NONE;
 static uint32_t  in_flight_since_ms;
 static uint32_t  next_poll_ms;
@@ -548,10 +549,14 @@ static void handle_event(const disc_event_t *ev) {
     switch (ev->type) {
         case EV_ATTACH:
             printf("usb: device attached at address %u\n", ev->daddr);
+            attached_daddr = ev->daddr;
             break;
 
         case EV_DETACH:
             printf("usb: device detached at address %u\n", ev->daddr);
+            if (ev->daddr == attached_daddr) {
+                attached_daddr = 0;
+            }
             if (ev->daddr == drive_daddr) {
                 drive_daddr = 0;
                 in_flight = OP_NONE;
@@ -675,6 +680,10 @@ void disc_request_restart(const char *why) {
 }
 
 uint32_t disc_restarts(void) { return restart_count; }
+
+uint8_t disc_attached_daddr(void) {
+    return (drive_daddr != 0) ? 0 : attached_daddr;
+}
 
 static void do_restart(void) {
     restart_pending = false;

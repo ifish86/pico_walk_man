@@ -1362,7 +1362,21 @@ static void cmd_tray(bool load) {
     const char *what = load ? "close" : "eject";
 
     if (!disc_present()) {
-        printf("%s: no drive\n", what);
+        /*
+         * Distinguish the two ways this fails. "No drive" was technically
+         * true for a device that had enumerated but was never claimed as
+         * mass storage, and sent a person looking at the wrong thing: the
+         * attach line had printed, so of course there was a drive.
+         */
+        uint8_t daddr = disc_attached_daddr();
+        if (daddr != 0) {
+            printf("%s: device at address %u has not answered as mass storage\n"
+                   "       yet. Give it a second and retry; if it never does,\n"
+                   "       flash usb_enum.uf2 to see what it reports.\n",
+                   what, daddr);
+        } else {
+            printf("%s: no drive\n", what);
+        }
         return;
     }
 

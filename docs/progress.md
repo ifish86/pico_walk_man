@@ -4036,3 +4036,39 @@ command is an instruction.
 Still unwired from the same builder: spin-down, which is the section 5 idle
 policy and the next entry on the stretch list. The drive currently idles with
 the disc spinning whenever the buffer is full.
+
+### "eject: no drive" was true and useless
+
+A second drive was plugged in, the console printed `usb: device attached at
+address 1`, and `eject` answered `eject: no drive`. Both messages were
+correct. They answer different questions.
+
+`disc_present()` is `drive_daddr != 0`, and `drive_daddr` is only set when a
+`TEST UNIT READY` has been *successfully submitted* -- which needs TinyUSB's
+MSC driver to have claimed the interface. `tuh_mount_cb()` fires earlier, at
+the end of enumeration. So between the attach line and the
+`usb: drive responding at address N` line there is a window, normally under
+the 500 ms poll interval, in which a drive is plainly attached and `eject`
+will say there is no drive. The same state can also be permanent, when
+`msch_open()` rejects the device for reporting anything other than subclass
+0x06 with protocol 0x50.
+
+disc.c knew about the attach and threw it away: `EV_ATTACH` only printed. It
+now keeps the address, and `disc_attached_daddr()` returns it *only while no
+drive is answering*, so the one caller that cares can tell a human which of
+the two states it is in and what to do about each:
+
+```
+eject: device at address 1 has not answered as mass storage
+       yet. Give it a second and retry; if it never does,
+       flash usb_enum.uf2 to see what it reports.
+```
+
+usb_enum.uf2 is the right second step because it already prints the verdict
+in as many words -- it walks the configuration descriptor and says whether
+TinyUSB's MSC host driver will accept or **reject** the device, and why.
+
+The lesson is not about USB. A status predicate that collapses two states
+with different remedies is fine for control flow and wrong for a message to
+a person, and the attach line printing right above the denial is what made
+it obvious.

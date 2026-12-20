@@ -38,6 +38,17 @@ void disc_task(void);
 /* --- What we know about the disc --- */
 
 bool              disc_present(void);          /* a drive is answering commands */
+
+/*
+ * The address of a USB device that enumerated but is not answering SCSI, or 0.
+ *
+ * disc_present() is the useful question nearly everywhere, but it conflates
+ * two states that fail differently: nothing plugged in, and something plugged
+ * in that TinyUSB's MSC driver never claimed (wrong subclass or protocol, or
+ * a mount chain that is still running). Only a message to a human needs to
+ * tell them apart.
+ */
+uint8_t           disc_attached_daddr(void);
 uint8_t           disc_daddr(void);            /* 0 when no drive */
 bool              disc_ready(void);            /* disc loaded and spun up */
 cd_media_status_t disc_media_status(void);
