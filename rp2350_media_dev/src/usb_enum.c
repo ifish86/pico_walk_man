@@ -244,6 +244,7 @@ static void report_interfaces(uint8_t daddr) {
            cfg->bMaxPower * 2u, cfg->bMaxPower);
 
     bool any_bot_scsi = false;
+    bool any_bot_atapi = false;   /* subclass 0x02 or 0x05, adapted by msc_atapi.c */
     bool any_mass_storage = false;
 
     const uint8_t *p = cfg_buf + cfg->bLength;
@@ -267,8 +268,13 @@ static void report_interfaces(uint8_t daddr) {
                 printf("                    mass storage: %s, %s\n",
                        msc_subclass_name(itf->bInterfaceSubClass),
                        msc_protocol_name(itf->bInterfaceProtocol));
-                if (itf->bInterfaceSubClass == 0x06 && itf->bInterfaceProtocol == 0x50) {
-                    any_bot_scsi = true;
+                if (itf->bInterfaceProtocol == 0x50) {
+                    if (itf->bInterfaceSubClass == 0x06) {
+                        any_bot_scsi = true;
+                    } else if (itf->bInterfaceSubClass == 0x02 ||
+                               itf->bInterfaceSubClass == 0x05) {
+                        any_bot_atapi = true;
+                    }
                 }
             }
         } else if (type == TUSB_DESC_ENDPOINT && p + sizeof(tusb_desc_endpoint_t) <= end) {
@@ -284,12 +290,19 @@ static void report_interfaces(uint8_t daddr) {
 
     if (any_bot_scsi) {
         printf("  => TinyUSB's MSC host driver will accept this device.\n");
+    } else if (any_bot_atapi) {
+        printf("  => Accepted, but only because src/msc_atapi.c is in the build.\n");
+        printf("     Stock msch_open() requires subclass 0x06 (SCSI transparent);\n");
+        printf("     this drive declares ATAPI, which is the same MMC command set\n");
+        printf("     over the same transport. The adapter hands msch_open() a copy\n");
+        printf("     of the descriptor reading 0x06. See that file's header.\n");
     } else if (any_mass_storage) {
         printf("  => TinyUSB's MSC host driver will REJECT this device.\n");
-        printf("     msch_open() requires subclass 0x06 (SCSI transparent) AND\n");
-        printf("     protocol 0x50 (Bulk-Only Transport). This drive reports\n");
-        printf("     something else, so tuh_msc_mount_cb() will never fire.\n");
-        printf("     Patch or wrap msch_open(); see proposal section 6.\n");
+        printf("     msch_open() accepts subclass 0x06 (SCSI transparent), and with\n");
+        printf("     src/msc_atapi.c also 0x02 and 0x05, all on protocol 0x50\n");
+        printf("     (Bulk-Only Transport). This drive reports neither, so\n");
+        printf("     tuh_msc_mount_cb() will never fire. Extend msc_atapi.c only\n");
+        printf("     if the command set is really MMC; see proposal section 6.\n");
     } else {
         printf("  => no mass storage interface here. Is this the right device?\n");
     }

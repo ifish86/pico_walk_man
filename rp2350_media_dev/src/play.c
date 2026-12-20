@@ -74,6 +74,7 @@
 #include "cd_ring.h"
 #include "cd_toc.h"
 #include "disc.h"
+#include "msc_atapi.h"
 #include "i2s.h"
 #include "ssd1306.h"
 #include "ui.h"
@@ -680,6 +681,10 @@ static void report_playback(const char *why) {
     if (disc_restarts() > 0) {
         printf("  usb           %lu host stack restart(s) to clear a wedge\n",
                (unsigned long)disc_restarts());
+    }
+    if (msc_atapi_adapted() > 0) {
+        printf("  usb           claimed as ATAPI: subclass 0x%02x presented as 0x06\n",
+               (unsigned)msc_atapi_subclass());
     }
 #if MEDIA_TINYUSB_EPX_BULK
     printf("  epx           %lu conflicts, %lu stale avail\n",

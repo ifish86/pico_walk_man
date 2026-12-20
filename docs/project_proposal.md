@@ -83,7 +83,7 @@ Rules:
 ## 6. Technical notes for the USB side
 
 - Use TinyUSB host from the SDK (`tinyusb_host`), with the RP2350 native USB controller. Drive `PICO_USB_MUX` high **before** `tuh_init()`.
-- USB optical drives usually report interface class 0x08, subclass 0x06 (SCSI transparent), protocol 0x50 (BOT). Some report subclass 0x02 (MMC-5). TinyUSB's MSC host may reject 0x02; patch or wrap it if needed.
+- USB optical drives usually report interface class 0x08, subclass 0x06 (SCSI transparent), protocol 0x50 (BOT). Some report subclass 0x02 (MMC-5). TinyUSB's MSC host may reject 0x02; patch or wrap it if needed. **Done, 2026-12-20**: it does reject it, and a second drive on the desk declares 0x02. Wrapped, not patched, in `src/msc_atapi.c`.
 - TinyUSB's MSC mount runs INQUIRY / TEST UNIT READY / READ CAPACITY. With an audio CD, or no disc, READ CAPACITY can fail or stall. The mount sequence may need to tolerate that, or be replaced with a custom sequence.
 - Send custom commands with `tuh_msc_scsi_command()`.
 - **READ TOC (0x43)**: format 0, MSF = 0 (LBA form). Parse track entries; the lead-out is track 0xAA. A track is audio when bit 2 of the control nibble is 0. Skip data tracks.

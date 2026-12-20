@@ -123,6 +123,31 @@ set(CD_PURE_SOURCES
 )
 
 # ---- M0: PSRAM fill / verify / throughput -------------------------------
+# ---- Accept ATAPI optical drives ----------------------------------------
+# TinyUSB's msch_open() claims an interface only at subclass 0x06 (SCSI
+# transparent). Many USB optical drives declare 0x02 (SFF-8020i / MMC) and
+# are otherwise identical -- one of the two drives on this desk does. Rather
+# than vendor msc_host.c for one predicate, rename its msch_open() and let
+# src/msc_atapi.c stand in front of it: usbh.c's class driver table is the
+# only reference, and usbh.c is compiled without this define.
+get_target_property(MEDIA_TUH_ALL tinyusb_host_base INTERFACE_SOURCES)
+set(MEDIA_TUH_MSC "")
+foreach(SRC IN LISTS MEDIA_TUH_ALL)
+    if(SRC MATCHES "/msc_host\\.c$")
+        list(APPEND MEDIA_TUH_MSC ${SRC})
+    endif()
+endforeach()
+list(LENGTH MEDIA_TUH_MSC MEDIA_TUH_MSC_COUNT)
+if(NOT MEDIA_TUH_MSC_COUNT EQUAL 1)
+    message(FATAL_ERROR
+        "expected exactly 1 msc_host.c in tinyusb_host_base, found "
+        "${MEDIA_TUH_MSC_COUNT}. src/msc_atapi.c would define a second "
+        "msch_open() and the link would fail; see that file's header.")
+endif()
+set_source_files_properties(${MEDIA_TUH_MSC} PROPERTIES
+    COMPILE_DEFINITIONS "msch_open=msch_open_scsi_only")
+message(STATUS "TinyUSB MSC host: ATAPI subclasses adapted via src/msc_atapi.c")
+
 add_executable(psram_test
     src/main.c
     src/board_init.c
@@ -146,6 +171,7 @@ pico_add_extra_outputs(psram_test)
 add_executable(usb_enum
     src/usb_enum.c
     src/board_init.c
+    src/msc_atapi.c
     src/cd_msf.c   # pure: turns a block count into mm:ss for the capacity line
 )
 
@@ -166,6 +192,7 @@ pico_add_extra_outputs(usb_enum)
 add_executable(toc_read
     src/toc_read.c
     src/board_init.c
+    src/msc_atapi.c
     src/cd_cdb.c    # pure: CDB builders
     src/cd_toc.c    # pure: READ TOC response parser
     src/cd_sense.c  # pure: sense data -> media status
@@ -191,6 +218,7 @@ pico_add_extra_outputs(toc_read)
 add_executable(sector_read
     src/sector_read.c
     src/disc.c
+    src/msc_atapi.c
     src/board_init.c
     src/cd_ring.c
     ${CD_PURE_SOURCES}
@@ -244,6 +272,7 @@ pico_add_extra_outputs(i2s_test)
 add_executable(play
     src/play.c
     src/disc.c
+    src/msc_atapi.c
     src/ssd1306.c
     src/board_init.c
     src/cd_ring.c

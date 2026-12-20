@@ -329,6 +329,7 @@ pico_walk_man/
         ├── cd_ring.c/.h        the PSRAM ring itself
         ├── i2s.c/.h, i2s.pio   PIO I2S transmitter, DMA double buffering
         ├── disc.c/.h           USB host, SCSI state machine, TOC and CD-Text
+        ├── msc_atapi.c/.h      lets TinyUSB claim ATAPI-subclass drives
         ├── ssd1306.c/.h        I2C transport for the panel
         ├── tusb_config.h       TinyUSB host configuration
         ├── ── one per firmware target ──
@@ -420,6 +421,16 @@ CD-Text reads, and the recovery path. It also owns the controller's health: a
 command abandoned on a timeout plus a refused submit is conclusive evidence
 that the shared bulk endpoint is wedged, and the answer is to restart the host
 stack, which is a software replug.
+
+**`msc_atapi`** — forty lines that decide whether a given drive works at all.
+TinyUSB's `msch_open()` claims a mass storage interface only at subclass
+`0x06`, SCSI transparent; plenty of optical drives declare `0x02`
+(SFF-8020i / MMC) instead, which is the same MMC command set over the same
+Bulk-Only Transport. The build compiles the SDK's `msc_host.c` with
+`-Dmsch_open=msch_open_scsi_only` and this file takes the name, handing the
+SDK a patched *copy* of the descriptor for ATAPI drives and the original for
+everything else. That is a work-around rather than a vendored file, which is
+the rule `external/tinyusb_epx/README.md` sets.
 
 **`ssd1306`** — I2C transport. Sends at most one dirty page per main-loop
 iteration, because a page is 2.9 ms of blocking I2C on the core that also

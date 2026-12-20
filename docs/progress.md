@@ -4072,3 +4072,88 @@ The lesson is not about USB. A status predicate that collapses two states
 with different remedies is fine for control flow and wrong for a message to
 a person, and the attach line printing right above the denial is what made
 it obvious.
+
+## A second drive, and the subclass that rejects it
+
+The new drive is a Generic/External, VID:PID `0x13fd:0x0840`, full speed,
+self-powered. `usb_enum` named the fault outright:
+
+```
+  itf 0 alt 0     : class 0x08 subclass 0x02 protocol 0x50, 2 endpoint(s)
+                    mass storage: SFF-8020i / MMC (ATAPI, typical for CD/DVD)
+  => TinyUSB's MSC host driver will REJECT this device.
+```
+
+`msch_open()` opens with
+
+```c
+TU_VERIFY(MSC_SUBCLASS_SCSI == desc_itf->bInterfaceSubClass &&
+          MSC_PROTOCOL_BOT  == desc_itf->bInterfaceProtocol);
+```
+
+Subclass 0x06 or nothing. This drive declares 0x02, SFF-8020i / MMC, so the
+interface is never claimed, `tuh_msc_scsi_command()` always fails, the probe
+loop in `poll_tick()` fails silently forever, and `drive_daddr` stays 0. That
+is the permanent form of the state the previous commit taught `eject` to
+describe -- and the useful outcome of that commit is that it pointed straight
+at `usb_enum` rather than at a retry.
+
+Proposal section 6 called this in advance: *"Some report subclass 0x02
+(MMC-5). TinyUSB's MSC host may reject 0x02; patch or wrap it if needed."*
+Nine milestones later, it does, and it does.
+
+The declaration is the only thing that differs. Subclass 0x02 is the same MMC
+command set over the same Bulk-Only Transport; every CDB this project sends
+(READ TOC, READ CD, TEST UNIT READY, REQUEST SENSE, START STOP UNIT) is MMC,
+which is why `cd-info` talks to both drives without noticing.
+
+### Wrapped, not vendored
+
+`external/tinyusb_epx/README.md` sets the rule -- work around when you can,
+vendor when you cannot -- and this one can be worked around. Vendoring
+`msc_host.c` would mean carrying 900 lines to change one predicate, a second
+MD5 guard, and re-vendoring on every SDK bump.
+
+What makes the wrap possible is that `msch_open()` is referenced exactly once
+upstream, in usbh.c's class driver table. So CMake compiles the SDK's
+`msc_host.c` with `-Dmsch_open=msch_open_scsi_only`, and compiles usbh.c
+without it: the table now resolves to `src/msc_atapi.c`. Confirmed in the
+link:
+
+```
+10003bb4 T msch_open            <- ours
+1000b724 T msch_open_scsi_only  <- the SDK's, renamed
+```
+
+Our `msch_open()` passes an unmodified descriptor through for anything that
+is not ATAPI-on-BOT, so a 0x06 drive and every USB stick behave exactly as
+upstream. For 0x02 and 0x05 it copies the interface descriptor and its
+endpoint descriptors, writes 0x06 into the copy, and calls the SDK with that.
+
+**The copy is the part worth keeping.** The descriptor usbh.c hands over
+points into the live enumeration buffer, which usbh.c then walks itself to
+find where the interface ends. Editing that byte in place would have worked
+and would have been a trap: usbh.c parsing a descriptor rewritten underneath
+it. A copy leaves the buffer alone.
+
+Two guards, because this is the kind of cleverness that rots quietly:
+
+- CMake counts the `msc_host.c` entries in `tinyusb_host_base` and fails the
+  configure if it is not exactly one. Zero means the rename silently did
+  nothing and `msch_open` is defined twice; two means something else is going
+  on.
+- If upstream refuses a descriptor we have just made acceptable, it is
+  checking something new, and the adapter says so on the console rather than
+  looking like the original bug.
+
+`usb_enum`'s verdict was updated in the same change, because it would
+otherwise still print REJECT for a drive the build now accepts. It
+distinguishes the three cases: accepted outright, accepted only because the
+adapter is in the build, and genuinely rejected.
+
+Unknown until it is on hardware: whether this drive then behaves. Being
+claimed is necessary, not sufficient -- it is full speed and self-powered,
+and the 27-sector `READ CD` ceiling and the EPX wedge are both properties of
+the host, not the drive, so they should carry over unchanged. `stats` now
+prints `claimed as ATAPI: subclass 0x02 presented as 0x06` when the adapter
+has fired, which is the one-line confirmation to look for.
