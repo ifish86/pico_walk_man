@@ -115,6 +115,27 @@ static void test_simple_commands(void) {
     /* Eject. */
     cd_cdb_start_stop_unit(cdb, false, true, false);
     CHECK_EQ(cdb[4], 0x02);
+
+    /* Load: close the tray. The same bit pair as eject with START set, which
+     * is why the two are one builder and not two. */
+    cd_cdb_start_stop_unit(cdb, true, true, true);
+    CHECK_EQ(cdb[0], 0x1b);
+    CHECK_EQ(cdb[1], 0x01);
+    CHECK_EQ(cdb[4], 0x03);
+
+    /* The four combinations are distinct, and nothing else in byte 4 is
+     * set: a stray power-condition nibble would be a different command. */
+    uint8_t seen[4];
+    for (unsigned i = 0; i < 4u; i++) {
+        cd_cdb_start_stop_unit(cdb, (i & 1u) != 0u, (i & 2u) != 0u, false);
+        CHECK_EQ(cdb[4] & 0xfcu, 0x00u);
+        seen[i] = cdb[4];
+    }
+    for (unsigned i = 0; i < 4u; i++) {
+        for (unsigned j = i + 1u; j < 4u; j++) {
+            CHECK(seen[i] != seen[j]);
+        }
+    }
 }
 
 /* A builder must not leave stale bytes from a previous, longer command. */

@@ -3983,3 +3983,56 @@ looked fine in every short-title case and only shown up on someone else's
 disc.
 
 1016 checks in `ui`, 118 in `cd_text`.
+
+## `eject` and `close`
+
+The CDB builder was already there. `cd_cdb_start_stop_unit()` was written
+during M1, with spin up, spin down and eject documented and tested, and had
+never had a caller. Adding the command meant adding the *caller*, plus the one
+combination the builder's comment had not named: `start=true, load_eject=true`
+is load, which closes the tray. One builder, four meanings, one bit apart --
+which is why they are not four functions.
+
+### IMMED is set, and that is the interesting decision
+
+A tray takes a second or three to move. The obvious implementation waits for
+the command to complete, and would be wrong here, because of something M8
+built: a command still outstanding at the 5-second timeout now sets disc.c's
+`wedge_suspect`, and a refused submit after that **restarts the whole USB host
+stack**. A slow tray would look exactly like the failure that recovery exists
+for, and an ordinary eject on an unhurried drive would tear down and
+re-enumerate the bus.
+
+So IMMED is set and the command returns as soon as the drive accepts it.
+Nothing is lost by not waiting, because the result already arrives through
+machinery that exists: the `TEST UNIT READY` poll reports `tray open` going
+out and `medium changed` coming back, the TOC is discarded and re-read either
+side, and CD-Text follows the TOC. The console narrates the whole sequence
+without `cmd_tray()` knowing anything about trays.
+
+```
+> eject
+eject: asking the drive...
+eject: accepted; watch for the tray
+disc: sense 02/3a/02  NOT READY -> tray open
+disc: removed (tray open)
+disc: cached TOC discarded
+```
+
+### `eject` stops first; the tray button does not
+
+Typing `eject` is an explicit "I am done with this disc", so it stops the
+transport and discards the buffer before sending the command. Letting the
+ordinary path handle it would open the tray and then keep playing for another
+forty seconds out of PSRAM -- which is the right answer for the physical
+button, and a strange one for a command somebody just typed.
+
+That asymmetry is deliberate and worth keeping: the two routes mean different
+things. A bump or a tray button is an accident to be ridden out; a typed
+command is an instruction.
+
+`close` does not stop anything, because there is nothing to stop.
+
+Still unwired from the same builder: spin-down, which is the section 5 idle
+policy and the next entry on the stretch list. The drive currently idles with
+the disc spinning whenever the buffer is full.

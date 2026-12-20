@@ -1331,6 +1331,67 @@ static void cmd_cdtext(bool raw) {
     printf("\n");
 }
 
+/*
+ * Tray control: START STOP UNIT with LoEj set.
+ *
+ * IMMED is set, so the drive answers as soon as it has accepted the command
+ * rather than when the tray has finished moving. That is not impatience. A
+ * tray takes a second or three, and a command still outstanding at the 5 s
+ * timeout is now treated as evidence of a wedged endpoint -- it sets
+ * disc.c's wedge_suspect, and a refused submit after that restarts the whole
+ * host stack. Waiting for a slow tray would make an ordinary eject look
+ * exactly like the failure that recovery exists for.
+ *
+ * Nothing is lost by not waiting: the result arrives through the machinery
+ * that already exists. The TEST UNIT READY poll reports `tray open` on the
+ * way out and `medium changed` on the way back, the TOC is discarded and
+ * re-read either side, and CD-Text follows the TOC. The console shows all of
+ * it without this command knowing anything about trays.
+ */
+static void startstop_done(bool ok, uint8_t csw, uint32_t residue, void *ctx) {
+    (void)residue;
+    const char *what = (const char *)ctx;
+    if (!ok) {
+        ASYNC_PRINTF("%s: the drive refused it (CSW %u)\n", what, csw);
+        return;
+    }
+    ASYNC_PRINTF("%s: accepted; watch for the tray\n", what);
+}
+
+static void cmd_tray(bool load) {
+    const char *what = load ? "close" : "eject";
+
+    if (!disc_present()) {
+        printf("%s: no drive\n", what);
+        return;
+    }
+
+    /*
+     * Typing `eject` is an explicit "I am done with this disc", so stop
+     * first and discard the buffer. Letting the normal path handle it would
+     * open the tray and then keep playing for another forty seconds from
+     * RAM, which is the right answer for the tray *button* and a strange one
+     * for a command the person just typed.
+     */
+    if (!load && state != ST_STOPPED) {
+        transport_stop(what);
+    }
+
+    if (disc_busy()) {
+        printf("%s: the drive is busy, try again\n", what);
+        return;
+    }
+
+    uint8_t cdb[16];
+    size_t n = cd_cdb_start_stop_unit(cdb, load /* start */, true /* LoEj */,
+                                      true /* immediate */);
+    if (!disc_submit(cdb, n, NULL, 0, startstop_done, (void *)what)) {
+        printf("%s: could not issue the command\n", what);
+        return;
+    }
+    printf("%s: asking the drive...\n", what);
+}
+
 static void cmd_screen(void) {
     char row[SSD1306_WIDTH + 1];
     ui_status_t st;
@@ -1372,7 +1433,9 @@ static void cmd_help(void) {
         "  stall <seconds>   stop reading, to prove the buffer carries playback\n"
         "  mon               toggle the periodic status line\n"
         "  screen            print what the OLED is showing, as text\n"
-        "  cdtext [raw]      read CD-Text; `raw` also lists the packs\n\n",
+        "  cdtext [raw]      show CD-Text; `raw` also lists the packs\n"
+        "  eject             stop, and open the tray\n"
+        "  close             close the tray\n\n",
         (unsigned)CD_PLAYER_RESTART_SECONDS,
         (unsigned)CD_READ_MAX_SECTORS_PER_CMD,
         (unsigned)CD_RING_LOW_WATERMARK_PCT,
@@ -1531,6 +1594,10 @@ static void run_line(void) {
         cmd_screen();
     } else if (word_is(&p, "cdtext")) {
         cmd_cdtext(word_is(&p, "raw"));
+    } else if (word_is(&p, "eject")) {
+        cmd_tray(false);
+    } else if (word_is(&p, "close")) {
+        cmd_tray(true);
     } else if (word_is(&p, "mon")) {
         monitor = !monitor;
         printf("mon: %s\n", monitor ? "on" : "off");

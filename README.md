@@ -224,6 +224,7 @@ is read and printed, and CD-Text follows if the disc has any.
   mon               toggle the periodic status line
   screen            print what the OLED is showing, as text
   cdtext [raw]      show CD-Text; `raw` also lists the packs
+  eject / close     open and close the tray
 ```
 
 The tunables are console commands rather than constants on purpose: the right

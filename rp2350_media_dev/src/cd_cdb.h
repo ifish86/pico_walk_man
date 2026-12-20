@@ -76,6 +76,7 @@ size_t cd_cdb_request_sense(uint8_t *cdb, uint8_t alloc_len);
  *   start=true, load_eject=false : spin up
  *   start=false, load_eject=false: spin down (the section 5 idle policy)
  *   start=false, load_eject=true : eject
+ *   start=true,  load_eject=true : load (close the tray)
  * `immed` returns as soon as the command is accepted rather than waiting.
  */
 size_t cd_cdb_start_stop_unit(uint8_t *cdb, bool start, bool load_eject, bool immed);
