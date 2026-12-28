@@ -70,6 +70,7 @@
 
 #include "tusb.h"
 
+#include "cd_c2.h"
 #include "cd_cdb.h"
 #include "cd_msf.h"
 #include "cd_read.h"
@@ -87,6 +88,8 @@ typedef enum {
     OP_TOC_FULL,
     OP_CDTEXT_HEADER,
     OP_CDTEXT_FULL,
+    OP_CAPS_HEADER,
+    OP_CAPS_FULL,
     OP_APP /* submitted by a caller through disc_submit() */
 } scsi_op_t;
 
@@ -99,6 +102,8 @@ static const char *op_name(scsi_op_t op) {
         case OP_TOC_FULL:   return "READ TOC";
         case OP_CDTEXT_HEADER: return "READ TOC (CD-Text header)";
         case OP_CDTEXT_FULL:   return "READ TOC (CD-Text)";
+        case OP_CAPS_HEADER: return "MODE SENSE (capabilities header)";
+        case OP_CAPS_FULL:   return "MODE SENSE (capabilities)";
         case OP_APP:        return "application command";
         default:            return "?";
     }
@@ -174,6 +179,64 @@ static uint8_t last_sense[3];
 static bool    last_sense_valid;
 
 static bool     toc_valid;
+
+/*
+ * The drive's C2 capability, from Mode Page 2Ah byte 5 bit 4.
+ *
+ * This is read once per drive, not once per disc, because it is a property of
+ * the drive. It has to be read at all because MMC says a drive without C2
+ * support returns a zero-filled C2 block -- indistinguishable from a flawless
+ * sector -- so the data can never answer the question itself. See cd_c2.h.
+ *
+ * `caps_probed` stays false until an answer actually arrives, and
+ * `c2_supported` stays false unless the bit was definitely set, so every
+ * failure path lands on "no C2".
+ */
+static bool     caps_probed;
+static bool     c2_supported;
+/*
+ * Page 2Ah is read in two steps for the same reason READ TOC is: asking for
+ * more than the drive wants to send makes some drives stall the data phase
+ * instead of short-transferring, and this drive is one of them. Asking for a
+ * flat 192 bytes timed out every time, which then tripped the wedge detector
+ * and restarted the host stack in a loop.
+ *
+ * MODE SENSE (10) has the same shape as READ TOC: bytes 0-1 are the Mode Data
+ * Length, counting the bytes after them. So read the 8-byte header, then ask
+ * for exactly what the drive says it has.
+ */
+#define CAPS_HEADER_BYTES 8u
+#define CAPS_READ_BYTES 192u
+static uint8_t  caps_buf[CAPS_READ_BYTES];
+static uint16_t caps_want_bytes;
+
+/*
+ * The probe must be unable to loop, whatever the drive does.
+ *
+ * `caps_probed` is latched by the completion handler -- but a timeout never
+ * reaches a completion handler, so counting only there left a drive that
+ * never answers retrying forever, and each retry restarted the host stack.
+ * The attempt counter is incremented when the command is *issued*, which is
+ * the only place that sees every outcome including silence.
+ */
+#define CAPS_MAX_ATTEMPTS 2u
+static uint8_t  caps_attempts;
+
+/*
+ * ...and a second bound that nothing resets.
+ *
+ * The per-drive counter alone is not enough, because a timeout restarts the
+ * host stack, a restart detaches the drive, and the detach path clears the
+ * per-drive state -- so the counter it was relying on resets on exactly the
+ * cycle it was meant to stop. That is the loop seen on hardware: probe,
+ * time out, restart, re-enumerate, re-read the TOC, probe again, forever.
+ *
+ * This one survives re-enumeration and only a power cycle or `c2 retry`
+ * clears it, so a drive swap still gets a fresh look while a drive that
+ * cannot answer can never cost more than a handful of attempts.
+ */
+#define CAPS_MAX_ATTEMPTS_TOTAL 4u
+static uint8_t  caps_attempts_total;
 static cd_toc_t toc_cache;
 
 static uint8_t  toc_buf[CD_TOC_MAX_BYTES];
@@ -242,6 +305,20 @@ static bool issue_tur(uint8_t daddr) {
     uint8_t cdb[16];
     size_t len = cd_cdb_test_unit_ready(cdb);
     return scsi_issue(daddr, OP_TUR, cdb, len, NULL, 0);
+}
+
+static bool issue_caps(uint8_t daddr, scsi_op_t op, uint16_t want) {
+    uint8_t cdb[16];
+    size_t len = cd_cdb_mode_sense10(cdb, CD_MODE_PAGE_CD_CAPABILITIES, want);
+    memset(caps_buf, 0, sizeof(caps_buf));
+    if (!scsi_issue(daddr, op, cdb, len, caps_buf, want)) {
+        return false;
+    }
+    if (op == OP_CAPS_HEADER) {
+        caps_attempts++;
+        caps_attempts_total++;
+    }
+    return true;
 }
 
 static bool issue_sense(uint8_t daddr) {
@@ -429,6 +506,74 @@ static void handle_sense_done(uint8_t daddr, uint8_t status) {
     }
 }
 
+/*
+ * Page 2Ah came back, or did not. Either way the question is settled for this
+ * drive: a drive that refuses MODE SENSE is not going to produce trustworthy
+ * C2 either, and retrying forever would just keep stealing the command slot.
+ */
+static void handle_caps_header_done(uint8_t daddr, uint8_t status,
+                                   uint32_t residue) {
+    if (status != MSC_CSW_STATUS_PASSED || residue > CAPS_HEADER_BYTES - 2u) {
+        caps_probed = true;
+        c2_supported = false;
+        printf("disc: MODE SENSE page 2Ah header failed (CSW %u);"
+               " assuming no C2\n", status);
+        return;
+    }
+
+    /* Bytes 0-1 count the bytes that follow them, so the whole response is
+     * that plus the two bytes of the field itself. */
+    uint32_t total = (uint32_t)cd_get_be16(caps_buf) + 2u;
+    if (total > CAPS_READ_BYTES) {
+        total = CAPS_READ_BYTES;
+    }
+    if (total < CAPS_HEADER_BYTES) {
+        caps_probed = true;
+        c2_supported = false;
+        printf("disc: page 2Ah claims %lu bytes; assuming no C2\n",
+               (unsigned long)total);
+        return;
+    }
+
+    caps_want_bytes = (uint16_t)total;
+    if (!issue_caps(daddr, OP_CAPS_FULL, caps_want_bytes)) {
+        /* Contention, not an error: the poller tries the header again. */
+        return;
+    }
+}
+
+static void handle_caps_done(uint8_t status, uint32_t residue) {
+    caps_probed = true;
+    c2_supported = false;
+
+    if (status != MSC_CSW_STATUS_PASSED) {
+        printf("disc: MODE SENSE page 2Ah failed (CSW %u); assuming no C2\n",
+               status);
+        return;
+    }
+
+    const uint32_t got =
+        (residue <= caps_want_bytes) ? (caps_want_bytes - residue) : 0u;
+
+    bool sup = false;
+    if (!cd_c2_from_mode_page(caps_buf, got, &sup)) {
+        /* Print what arrived rather than only that it was rejected: the
+         * header and the first page descriptor are all it takes to tell a
+         * drive that answered oddly from one that answered with nothing. */
+        printf("disc: page 2Ah unreadable (%lu bytes); assuming no C2\n",
+               (unsigned long)got);
+        printf("disc: raw:");
+        for (uint32_t i = 0; i < got && i < 16u; i++) {
+            printf(" %02x", caps_buf[i]);
+        }
+        printf("\n");
+        return;
+    }
+    c2_supported = sup;
+    printf("disc: C2 error pointers %s\n",
+           sup ? "supported" : "NOT supported by this drive");
+}
+
 static void handle_toc_header_done(uint8_t daddr, uint8_t status, uint32_t residue) {
     if (status != MSC_CSW_STATUS_PASSED) {
         printf("disc: READ TOC header failed (CSW %u); will retry\n", status);
@@ -561,6 +706,9 @@ static void handle_event(const disc_event_t *ev) {
                 drive_daddr = 0;
                 in_flight = OP_NONE;
                 toc_valid = false;
+                caps_probed = false;
+                caps_attempts = 0;
+                c2_supported = false;
                 text_valid = false;
                 text_unsupported = false;
                 disc_state_valid = false;
@@ -597,6 +745,8 @@ static void handle_event(const disc_event_t *ev) {
                 case OP_TOC_FULL:   handle_toc_full_done(ev->status, ev->residue); break;
                 case OP_CDTEXT_HEADER: handle_cdtext_header_done(ev->daddr, ev->status, ev->residue); break;
                 case OP_CDTEXT_FULL:   handle_cdtext_full_done(ev->status, ev->residue); break;
+                case OP_CAPS_HEADER: handle_caps_header_done(ev->daddr, ev->status, ev->residue); break;
+                case OP_CAPS_FULL:   handle_caps_done(ev->status, ev->residue); break;
                 default: break;
             }
             break;
@@ -639,6 +789,27 @@ static void poll_tick(void) {
     next_poll_ms = now + POLL_INTERVAL_MS;
 
     if (drive_daddr != 0) {
+        /*
+         * Ask once what the drive can do. Only when the drive is READY: the
+         * first attempt went out during spin-up and timed out, which is a
+         * poor way to learn that a busy drive has better things to do.
+         *
+         * Bounded by attempt count, not just by the latched answer, because
+         * a timeout never reaches handle_caps_done() and an unbounded retry
+         * restarts the host stack every time it fires.
+         */
+        if (!caps_probed && disc_state_valid && disc_state == CD_MEDIA_READY) {
+            if (caps_attempts >= CAPS_MAX_ATTEMPTS ||
+                caps_attempts_total >= CAPS_MAX_ATTEMPTS_TOTAL) {
+                caps_probed = true;
+                c2_supported = false;
+                printf("disc: page 2Ah did not answer in %u attempts;"
+                       " assuming no C2\n", (unsigned)caps_attempts_total);
+            } else if (issue_caps(drive_daddr, OP_CAPS_HEADER,
+                                  CAPS_HEADER_BYTES)) {
+                return;
+            }
+        }
         /* A failure here is endpoint contention, not an error: say nothing
          * and try again on the next tick. */
         (void)issue_tur(drive_daddr);
@@ -737,6 +908,16 @@ void disc_task(void) {
 
 bool disc_present(void) { return drive_daddr != 0; }
 uint8_t disc_daddr(void) { return drive_daddr; }
+void disc_c2_retry(void) {
+    caps_probed = false;
+    c2_supported = false;
+    caps_attempts = 0;
+    caps_attempts_total = 0;
+}
+
+bool disc_c2_supported(void) { return caps_probed && c2_supported; }
+bool disc_c2_probed(void) { return caps_probed; }
+
 bool disc_ready(void) { return disc_state_valid && disc_state == CD_MEDIA_READY; }
 cd_media_status_t disc_media_status(void) {
     return disc_state_valid ? disc_state : CD_MEDIA_OTHER_ERROR;

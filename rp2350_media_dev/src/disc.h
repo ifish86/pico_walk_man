@@ -55,6 +55,18 @@ cd_media_status_t disc_media_status(void);
 bool              disc_has_toc(void);
 const cd_toc_t   *disc_toc(void);              /* NULL unless disc_has_toc() */
 
+/*
+ * Does this drive report C2 error pointers? Read once per drive from Mode
+ * Page 2Ah byte 5 bit 4, and false until an answer has actually arrived.
+ *
+ * Checking this is not optional before believing any C2 data: MMC specifies
+ * that a drive without C2 support returns a zero-filled block, which reads
+ * exactly like a perfect sector. See cd_c2.h.
+ */
+bool              disc_c2_supported(void);
+bool              disc_c2_probed(void);        /* false until page 2Ah answered */
+void              disc_c2_retry(void);         /* ask again, e.g. after a drive swap */
+
 /* --- The command slot --- */
 
 /* True when a command is outstanding, ours or the poller's. */

@@ -73,7 +73,9 @@ never as a magic number in a source file.
 | PSRAM | 8 MiB APS6404-class, QMI CS1 window, CS on **GPIO47** |
 | Flash | 4 MiB W25Q080-compatible |
 | DAC | PCM5102A module — DATA GPIO9, BCLK GPIO10, LRCLK GPIO11 |
-| Display | SSD1306 128×32 on I2C1 — SDA GPIO2, SCL GPIO3, address 0x3C |
+| Display | SSD1306 128×32 on I2C1 — SDA GPIO2, SCL GPIO3, address 0x3C (diagnostic) |
+| Panel | SH1122 256×64, 16-grey, on SPI0 — SCK GPIO18, MOSI GPIO19, CS GPIO17, DC GPIO21, RES GPIO20 (product) |
+| Buttons | 7 momentary on GPIO25–31 — play, seek−, seek+, stop, pause, prev, next; to GND, internal pull-ups |
 | Console | UART0 — TX GPIO0, RX GPIO1, 115200 baud, via a debug probe |
 | USB mux | GPIO39 selects the USB-A socket (host) over USB-C |
 | Drive | tested with an ASUS SBC-06D2X-U |
@@ -223,6 +225,9 @@ is read and printed, and CD-Text follows if the disc has any.
   stall <seconds>   stop reading, to prove the buffer carries playback
   mon               toggle the periodic status line
   screen            print what the OLED is showing, as text
+  panel             print what the 256x64 display is showing
+  buttons           show the transport buttons and their wiring
+  c2 [on|off|retry] C2 error pointers: what the drive reports
   cdtext [raw]      show CD-Text; `raw` also lists the packs
   eject / close     open and close the tray
 ```
@@ -322,15 +327,22 @@ pico_walk_man/
         ├── cd_player.c/.h      track selection, span resolution
         ├── cd_tone.c/.h        test-tone generator
         ├── cd_crc32.c/.h       checksum for dump verification
-        ├── ssd1306_fb.c/.h     framebuffer, 5x7 font, dirty-page tracking
-        ├── ui.c/.h             screen layout
+        ├── font5x7.c/.h        the 5x7 font, shared by both panels
+        ├── ssd1306_fb.c/.h     128x32 1bpp framebuffer, dirty-page tracking
+        ├── ui.c/.h             128x32 diagnostic layout
+        ├── sh1122_fb.c/.h      256x64 4bpp framebuffer, dirty-band tracking
+        ├── panel.c/.h          256x64 product layout
+        ├── buttons.c/.h        debouncing and edge detection
+        ├── cd_seek.c/.h        seek rate ramp and cursor arithmetic
+        ├── cd_c2.c/.h          C2 error pointers: parsing and policy
         ├── ── SDK-dependent ──
         ├── board_init.c/.h     clocks, PSRAM, the 152.4 MHz setup
         ├── cd_ring.c/.h        the PSRAM ring itself
         ├── i2s.c/.h, i2s.pio   PIO I2S transmitter, DMA double buffering
         ├── disc.c/.h           USB host, SCSI state machine, TOC and CD-Text
         ├── msc_atapi.c/.h      lets TinyUSB claim ATAPI-subclass drives
-        ├── ssd1306.c/.h        I2C transport for the panel
+        ├── ssd1306.c/.h        I2C transport for the small panel
+        ├── sh1122.c/.h         SPI transport for the product panel
         ├── tusb_config.h       TinyUSB host configuration
         ├── ── one per firmware target ──
         ├── play.c              the player: transport, policy, console, display
@@ -432,6 +444,88 @@ SDK a patched *copy* of the descriptor for ATAPI drives and the original for
 everything else. That is a work-around rather than a vendored file, which is
 the rule `external/tinyusb_epx/README.md` sets.
 
+**`font5x7`** — the font itself, lifted out of `ssd1306_fb` when the second
+panel arrived. Two framebuffers of different depth and geometry want the same
+glyphs, and a second copy of a 64-glyph table is a second thing to keep right.
+
+**`sh1122_fb`** — the 256×64 framebuffer at 4 bits per pixel. One byte holds
+two horizontally adjacent pixels, high nibble on the left, which is the one
+detail that is silent when wrong: swap the nibbles and the panel still works
+with every pixel pair exchanged, which looks like a blurry display rather than
+a fault. It has its own test. Dirty tracking is by 8-row band rather than
+page, since the SH1122 is row addressed and has no page.
+
+**`panel`** — the product layout: the CD-Text title or `TRACK n`, a transport
+symbol, the elapsed time at triple size, time remaining, a seek bar, the track
+count and a buffer meter — plus a disc icon that turns while the drive is
+actually reading and sits still in the gaps, and a lid symbol when the drive
+reports its door open. Pure, like `ui`, and tested the same way: `./test_panel
+-v` prints every screen as text, which is how the layout was reviewed before
+the display was wired up.
+
+**`sh1122`** — SPI transport, and the one place where this panel differs in
+kind from the small one. Four-wire SPI has no reply path, so there is no
+probe: an empty header, a shorted reset and a working display are
+indistinguishable from the firmware's side. `sh1122_init()` therefore returns
+void, nothing depends on the panel existing, and the `panel` console command
+exists because dumping the framebuffer over UART is the only substitute for
+asking the display whether it is there. The clock is 4 MHz because the
+datasheet's tSCYC minimum of 250 ns says so, which makes a band 2 ms and a
+whole frame 16.4 ms.
+
+**`buttons`** — debouncing and edge detection, as a function from a raw
+bitmask and a timestamp to events. Pure because the failure mode it guards
+against — one spurious track skip an hour — needs a real switch, a real finger
+and patience to reproduce, and is invisible in a log. The tests drive it with
+contact patterns a finger cannot produce on demand: a 3 ms bounce burst, a
+19 ms glitch that must be rejected, a 21 ms press that must not be, and a
+counter wrap at 49 days.
+
+The interval is in milliseconds rather than poll counts, deliberately: a shift
+register or an integrator silently changes its debounce time when the main
+loop's rate changes.
+
+**`cd_c2`** — C2 error pointers, which are the drive telling us which bytes
+its CIRC stage could not recover and had to interpolate over. Without them a
+CRC-32 only proves we transported faithfully whatever the drive invented; with
+them, "bit perfect" has per-byte evidence behind it. `READ CD` returns 294
+bytes per sector, one bit per audio byte, MSB first — so sector byte 0 is bit
+7 of C2 byte 0, which is the opposite of the usual habit and gets its own
+test. The module counts flagged bytes, finds the longest consecutive run
+(which is what separates one dropped sample from a hole), and keeps per-span
+totals.
+
+The capability check is not optional, and the reason is a trap in the standard
+itself. MMC specifies that a drive *without* C2 support returns a zero-filled
+block — byte for byte identical to a flawless sector. The command succeeds and
+nothing is reported, so a player that skipped the check would display a perfect
+error rate forever and mean nothing by it. The only honest answer comes from
+Mode Page 2Ah byte 5 bit 4, read once per drive, and every malformed or missing
+response is treated as "no C2" rather than guessed at. `cd_c2_stats_t` carries
+the `supported` flag next to the counters on purpose: it should be awkward to
+print one without the other.
+
+The field order within a returned sector is the one thing MMC never states, so
+it was measured rather than assumed: `dump` asks for C2 and strips it again
+before the checksum, which makes the same range produce an identical crc32
+with C2 on and off only if the audio really does come first. It does —
+`d22a3ab9` either way at LBA 1000, with `bytes=37632` confirming the 294-byte
+blocks were found and removed.
+
+Asking for C2 costs 12.5% more bytes over USB, against a 17% duty cycle — which
+is the point of the buffer. A 1x transport can generate C2 and do nothing with
+it, because the samples are due at the DAC now; reading ahead into 23 seconds
+of PSRAM leaves time to look again. Acting on the verdict is not in this change
+— the data is counted and reported, not yet used to trigger a re-read.
+
+**`cd_seek`** — the seek rate ramp and cursor arithmetic. Three discrete
+tiers (8×, 32×, 128×) rather than a smooth curve, because a smooth ramp makes
+a two-second nudge impossible — the rate is still accelerating as you let go.
+It carries a fractional remainder in thousandths of a sector, which is not
+fussiness: the buttons are polled every main-loop iteration, so the obvious
+`rate * elapsed_ms / 1000` truncates to zero every time and the cursor never
+moves at the slow tier while appearing to work at the fast one.
+
 **`ssd1306`** — I2C transport. Sends at most one dirty page per main-loop
 iteration, because a page is 2.9 ms of blocking I2C on the core that also
 services USB.
@@ -460,6 +554,10 @@ cd rp2350_media_dev/tests && make
 | `cd_player` | track selection and span resolution |
 | `cd_text` | a fixture reproducing a real disc, expectations from `cd-info` |
 | `ssd1306_fb`, `ui` | drawing and layout, asserted against pixel columns |
+| `buttons` | debouncing, against bounce bursts and glitches a finger cannot produce on demand |
+| `cd_seek` | the seek rate ramp, cursor clamping, and the sub-millisecond accumulator |
+| `cd_c2` | C2 bit order, run detection, and the capability check failing closed |
+| `panel` | the 256x64 framebuffer and product layout; `./test_panel -v` prints every screen as text |
 | `cd_crc32`, `cdcmp` | dump verification |
 
 Two conventions are worth knowing before adding to them. Fixtures are not

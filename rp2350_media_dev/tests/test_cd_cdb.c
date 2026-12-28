@@ -47,7 +47,7 @@ static void test_read_toc(void) {
 static void test_read_cd(void) {
     uint8_t cdb[CD_CDB_MAX_LEN];
 
-    CHECK_EQ(cd_cdb_read_cd(cdb, 0x00112233u, 27), 12);
+    CHECK_EQ(cd_cdb_read_cd(cdb, 0x00112233u, 27, false), 12);
     CHECK_EQ(cdb[0], 0xbe);
     CHECK_EQ(cdb[1], 0x04); /* expected sector type = CD-DA */
     CHECK_EQ(cdb[2], 0x00); /* LBA, big-endian */
@@ -62,13 +62,13 @@ static void test_read_cd(void) {
     CHECK_EQ(cdb[11], 0x00);
 
     /* A 24-bit count must fill all three bytes. */
-    cd_cdb_read_cd(cdb, 0, 0x00abcdefu);
+    cd_cdb_read_cd(cdb, 0, 0x00abcdefu, false);
     CHECK_EQ(cdb[6], 0xab);
     CHECK_EQ(cdb[7], 0xcd);
     CHECK_EQ(cdb[8], 0xef);
 
     /* The highest LBA a 32-bit field can carry. */
-    cd_cdb_read_cd(cdb, 0xffffffffu, 1);
+    cd_cdb_read_cd(cdb, 0xffffffffu, 1, false);
     CHECK_EQ(cdb[2], 0xff);
     CHECK_EQ(cdb[5], 0xff);
 }

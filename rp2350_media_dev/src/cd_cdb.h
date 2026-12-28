@@ -23,6 +23,7 @@
 #define CD_CMD_READ_TOC          0x43
 #define CD_CMD_SET_CD_SPEED      0xBB
 #define CD_CMD_READ_CD           0xBE
+#define CD_CMD_MODE_SENSE_10     0x5A
 
 /* READ TOC formats (CDB byte 2, bits 3:0). */
 #define CD_TOC_FORMAT_TOC          0
@@ -49,14 +50,33 @@ size_t cd_cdb_read_toc(uint8_t *cdb, uint8_t format, uint8_t start_track,
                        uint16_t alloc_len, bool msf);
 
 /*
- * READ CD (0xBE), 12-byte CDB: CD-DA sectors, user data only, no subchannel,
- * so each sector is exactly CD_SECTOR_BYTES (2352).
+ * READ CD (0xBE), 12-byte CDB: CD-DA sectors, user data, no subchannel.
  *
  * Expected sector type is set to CD-DA, which makes the drive refuse data
  * sectors rather than silently returning something of a different size.
  * `sector_count` is a 24-bit field.
+ *
+ * With `want_c2` false each sector is exactly CD_SECTOR_BYTES (2352). With it
+ * true the drive appends the 294-byte C2 error block, making the stride
+ * CD_READ_SECTOR_STRIDE_C2 (2646) -- see cd_read.h, because that changes how
+ * many sectors fit in one transfer.
+ *
+ * MMC (X3T10/1048D) Table 34 puts the Error field in byte 9 bits 2-1, and
+ * Table 36 gives 01b as "C2 error block data ... 2352 bits or 294 bytes".
+ * 10b would add a Block Error Byte and a pad byte on top; it is not used
+ * here, because that byte is only the logical OR of the 294 and we would
+ * rather walk them ourselves than carry two sources of the same truth.
  */
-size_t cd_cdb_read_cd(uint8_t *cdb, uint32_t lba, uint32_t sector_count);
+size_t cd_cdb_read_cd(uint8_t *cdb, uint32_t lba, uint32_t sector_count,
+                      bool want_c2);
+
+/*
+ * MODE SENSE (10) (0x5Ah) for one page, 10-byte CDB. Used for page 2Ah, the
+ * CD/DVD Capabilities and Mechanical Status page, whose byte 5 bit 4 is the
+ * only trustworthy answer to "does this drive do C2 at all".
+ */
+#define CD_MODE_PAGE_CD_CAPABILITIES 0x2A
+size_t cd_cdb_mode_sense10(uint8_t *cdb, uint8_t page, uint16_t alloc_len);
 
 /*
  * SET CD SPEED (0xBB), 12-byte CDB. Speeds are in kB/s; CD_SPEED_FASTEST

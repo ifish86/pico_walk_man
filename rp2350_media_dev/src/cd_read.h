@@ -54,6 +54,29 @@ _Static_assert((CD_READ_MAX_SECTORS_PER_CMD + 1) * CD_SECTOR_BYTES > CD_READ_MAX
 _Static_assert(CD_READ_DEFAULT_SECTORS_PER_CMD <= CD_READ_MAX_SECTORS_PER_CMD,
                "default READ CD chunk exceeds the transfer ceiling");
 
+/*
+ * With C2 error pointers requested the drive appends 294 bytes per sector, so
+ * the stride is 2646 and fewer sectors fit under the same 65535-byte ceiling.
+ *
+ * 24 * 2646 = 63504, and 25 * 2646 = 66150 > 65535. Pleasingly, 63504 is
+ * exactly what 27 * 2352 came to as well -- 2646/2352 is 9/8, and 27*8 and
+ * 24*9 are both 216 -- so the largest useful transfer is the same size either
+ * way and only the sector count changes.
+ */
+#define CD_C2_BLOCK_BYTES 294u
+#define CD_READ_SECTOR_STRIDE_C2 (CD_SECTOR_BYTES + CD_C2_BLOCK_BYTES)
+#define CD_READ_MAX_SECTORS_PER_CMD_C2 \
+    (CD_READ_MAX_XFER_BYTES / CD_READ_SECTOR_STRIDE_C2)
+
+_Static_assert(CD_READ_MAX_SECTORS_PER_CMD_C2 * CD_READ_SECTOR_STRIDE_C2 <=
+                   CD_READ_MAX_XFER_BYTES,
+               "C2 READ CD chunk would truncate in msc_host.c's uint16_t cast");
+_Static_assert((CD_READ_MAX_SECTORS_PER_CMD_C2 + 1) * CD_READ_SECTOR_STRIDE_C2 >
+                   CD_READ_MAX_XFER_BYTES,
+               "CD_READ_MAX_SECTORS_PER_CMD_C2 is not the true maximum");
+_Static_assert(CD_READ_MAX_SECTORS_PER_CMD_C2 == 24,
+               "the C2 ceiling moved; check the buffer sizing that assumed 24");
+
 /* Attempts at a sector before giving up and substituting silence
  * (docs/project_proposal.md section 6: "retry a few times, then fill the
  * sector with silence and move on. Log the LBA."). */

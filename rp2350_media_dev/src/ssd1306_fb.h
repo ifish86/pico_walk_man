@@ -45,15 +45,18 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "font5x7.h"
+
 #define SSD1306_WIDTH 128
 #define SSD1306_HEIGHT 32
 #define SSD1306_PAGES (SSD1306_HEIGHT / 8)
 #define SSD1306_FB_BYTES (SSD1306_WIDTH * SSD1306_PAGES)
 
-/* 5 columns of glyph plus one of spacing. */
-#define SSD1306_GLYPH_W 5
-#define SSD1306_GLYPH_H 7
-#define SSD1306_ADVANCE (SSD1306_GLYPH_W + 1)
+/* The font is shared with the SH1122 panel; these are aliases so existing
+ * callers and tests keep working. */
+#define SSD1306_GLYPH_W FONT5X7_W
+#define SSD1306_GLYPH_H FONT5X7_H
+#define SSD1306_ADVANCE FONT5X7_ADVANCE
 
 typedef struct {
     uint8_t data[SSD1306_FB_BYTES]; /* what should be on screen */

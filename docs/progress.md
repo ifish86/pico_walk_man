@@ -4157,3 +4157,453 @@ and the 27-sector `READ CD` ceiling and the EPX wedge are both properties of
 the host, not the drive, so they should carry over unchanged. `stats` now
 prints `claimed as ATAPI: subclass 0x02 presented as 0x06` when the adapter
 has fired, which is the one-line confirmation to look for.
+
+### The product display: SH1122 256x64 on SPI0
+
+The 128x32 OLED was always a diagnostic readout -- drive state, underrun
+count, laid out for whoever is debugging the thing. A 256x64 SH1122 arrived on
+GPIO16-21 with the brief "treat this as a final product display", which is a
+different job: what a listener looks at, showing what a CD player shows.
+
+So both exist. `ui.c` keeps the diagnostic screen and `panel.c` is the new
+one; they share the phase vocabulary (`ui_phase_t`, `ui_phase_word()`) on
+purpose, because two names for the same eight states would drift.
+
+#### Reading the datasheet rather than a vendor sketch
+
+Two things came out of SH1122 V0.0 that would have been wrong from memory.
+
+**The nibble order.** Figure 10 lays the RAM out as one byte per *pair* of
+horizontally adjacent pixels, high nibble on the left:
+
+```
+Row   COL0 COL1  ---  COL254 COL255
+0     D7 D6 D5 D4  D3 D2 D1 D0  ---
+```
+
+This is the detail worth testing, because getting it backwards is silent. The
+panel still works, every pixel pair merely exchanged, and the result reads as
+a slightly smeared display rather than an obvious fault. `test_panel.c` pins
+it: pixel (0,0) at full brightness must be `0xF0`, pixel (1,0) must be `0x0F`.
+
+**The clock ceiling is 4 MHz, not 16.** "System Buses Write Characteristics 3
+(For the Serial Interface MPU)" gives tSCYC, the serial clock cycle, a minimum
+of 250 ns. I had assumed 16 MHz, which would have been four times over spec on
+a bus with no error reporting of any kind.
+
+4 MHz makes a full 8 KiB frame 16.4 ms and one 1 KiB band 2.05 ms -- which is,
+within a whisker, the 2.9 ms the SSD1306's page costs at 400 kHz. The same
+send-one-unit-per-iteration shape applies for the same reason, and the
+arithmetic landing in the same place is a good sign the structure was right.
+
+Also noted, and acted on: tRW (reset low) min 5 us, tSAS/tSAH (the A0 setup
+and hold) 150 ns, SPI mode 0 with D7 first, and BS2..BS0 = 000 for 4-wire SPI
+-- the first thing to check if the panel stays dark.
+
+#### There is no probe, and it changes the contract
+
+The SSD1306 driver can ask whether a panel is there: an I2C address either
+ACKs or it does not, and `ssd1306_init()` returning false is a real answer.
+
+Four-wire SPI has no reply path at all. An empty header, a module with its
+reset line shorted, and a working display are indistinguishable. So
+`sh1122_init()` returns void, `sh1122_present()` answers the much weaker "the
+GPIOs are configured and an init sequence has gone out", and nothing in the
+firmware depends on the panel being real. The `panel` console command prints
+the framebuffer over UART, and that dump is the only substitute for a probe.
+
+#### What the screen shows
+
+```
+ y  1..15  CD-Text title, or TRACK n. Lid symbol right, title shortens for it
+ y 19..43  disc icon, transport symbol, elapsed at scale 3, remaining at 2
+ y 46..53  seek bar
+ y 56..62  TRACK n OF m, and the buffer meter
+```
+
+Three decisions worth recording:
+
+**The disc icon keys off `disc_busy()`, not the transport phase.** It turns
+while a READ CD is actually outstanding, which during playback is the 17% of
+the time the drive is refilling the ring, and sits still in the gaps. That is
+what was asked for and it is also an honest picture of how little of the time
+this architecture needs the drive.
+
+**A lid opened mid-track does not wipe the title.** The ring holds 23 to 44
+seconds and playback carries on out of PSRAM, so the music is still the
+subject of the screen; only the symbol changes. The title becomes LID OPEN
+only once there is nothing playing. Tested, because the tempting
+implementation checks `lid_open` first and gets it backwards.
+
+**Anti-aliased circles.** `sh1122_fb_disc()` and `_ring()` set boundary pixels
+to a fraction of the grey by coverage. At the 11-pixel radius the disc icon
+uses, a hard-edged circle is visibly a staircase and this is not -- which is
+most of what 16 greys are for on a panel this size.
+
+#### Fallout
+
+The font moved to `font5x7.c/.h`. Two framebuffers of different depth both
+want the same 64 glyphs and a second copy is a second thing to keep correct;
+`SSD1306_GLYPH_W` and friends are now aliases so the existing tests and
+callers did not have to change. The 371 `ssd1306_fb` checks and 1016 `ui`
+checks passed unchanged afterwards, which is what made the refactor safe to
+do at the same time as the new panel.
+
+Cost: `play.uf2` 143,872 -> 159,232 bytes. SRAM 107 KB of 520 KB, of which the
+new framebuffer and its shadow are 16 KB. Host tests 15 suites, `panel` adding
+148 checks.
+
+Not yet verified on hardware: everything above. The layout has been reviewed
+as text, the nibble order and the band arithmetic are tested, and the init
+sequence is derived from the datasheet rather than copied -- but no photons
+have been emitted.
+
+### Transport buttons on GPIO25..31
+
+Seven momentary buttons, lowest pin to highest: play, seek reverse, seek
+forward, stop, pause, previous, next. Section 8 of the proposal said
+"Controls: none for the demo" with physical buttons as a stretch goal, so this
+is that goal, arriving on the same day as the product display and for the same
+reason -- the thing is starting to look like a product.
+
+Five of the seven already existed as console commands and needed only
+dispatch. Seek did not exist at all.
+
+#### Two pure modules rather than one lump in play.c
+
+`buttons.c` debounces and detects edges; `cd_seek.c` holds the rate ramp and
+the cursor arithmetic. Both are host-tested, and both are the kind of code
+that justifies the rule.
+
+Debouncing in particular: the failure mode is one spurious track skip an hour,
+it needs a real switch and a real finger to reproduce, and it leaves nothing
+in a log. The tests drive the state machine with contact patterns a finger
+cannot produce on demand -- a 3 ms bounce burst, a 19 ms glitch that must be
+rejected, a 21 ms press that must not be, a button bouncing while another is
+held, all seven shorted at once, and a press that straddles the 49-day wrap of
+the millisecond counter.
+
+The interval is in milliseconds, not poll counts. A shift register or an
+integrator -- the two usual implementations -- are both tied to the poll rate,
+so changing how often the main loop runs silently changes the debounce time.
+
+#### Seek: silent scrub, committed once
+
+A conventional CD player scans audibly because its read rate *is* its playback
+rate. This one cannot do that cheaply: committing a position means resetting
+the ring and pre-rolling again, about two seconds of drive work. Per step,
+that makes the button useless.
+
+So holding seek moves a cursor with the audio silenced and the display
+following it, and the span is rebuilt exactly once, on release. One ring reset
+for the whole gesture instead of one per step.
+
+`transport_play()` became `transport_play_from(track, start_override)`, where
+the override replaces the track's start LBA and leaves the span end alone.
+That works because the position readout has always been `span_start +
+ring.popped` -- moving `span_start` moves the player, and nothing else in the
+producer or the consumer had to change. The override is a pointer rather than
+a sentinel, because 0 is a perfectly good LBA on track 1 and "no override" has
+to be distinguishable from "the very beginning".
+
+The rate ramp is three discrete tiers rather than a curve:
+
+```
+held < 400 ms      8x real time   a tap moves a few seconds
+held < 1500 ms    32x             about a track a second
+held onwards     128x             a 74-minute disc in 35 s
+```
+
+Discrete because a smooth ramp makes the first gesture impossible: you cannot
+tap for two seconds if the rate is still accelerating while you let go.
+
+**The accumulator is not fussiness.** The buttons are polled every main-loop
+iteration, so the elapsed time between polls is usually 0 or 1 ms. The obvious
+`sectors = rate * elapsed_ms / 1000` truncates to zero on every one of those
+at 8x, so the cursor would never move at the slow tier -- while appearing to
+work perfectly at the fast one, which is the worst way for a bug to present.
+`cd_seek_t` carries the remainder in thousandths of a sector. The test that
+pins it runs a thousand 1 ms polls and one 1000 ms poll and requires them to
+land on the same sector.
+
+#### Decisions worth recording
+
+**The pause BUTTON toggles; the `pause` COMMAND does not.** A physical pause
+key that refuses to un-pause is a fault. `pause` on the console answering "not
+playing" is useful feedback. The asymmetry is deliberate.
+
+**Releasing seek always plays**, even if the player was paused when the
+gesture started. Letting go of a seek button is an unambiguous "go from here",
+and having it sometimes land in pause is worse than the inconsistency.
+
+**A transport button cancels a gesture in progress.** Otherwise the seek
+release would commit a position the user has just overridden by pressing stop.
+
+**Both seek buttons down holds position** rather than picking one, and the
+commit waits for the last of them to come up, so rolling a finger from one
+onto the other does not end the gesture mid-way.
+
+**One register read, not seven.** `gpio_get_all()` samples all seven at the
+same instant, which matters when two are pressed together. A compile-time
+check rejects a base pin that would push the range past GPIO31 and break that
+assumption.
+
+#### Wiring, and the one assumption
+
+Assumed: each button shorts its pin to GND with the internal pull-up doing the
+rest. `PICO_MEDIA_BTN_ACTIVE_LOW` in the board header is the single place to
+change if they are wired the other way.
+
+Boot prints the mapping, and if anything reads as pressed with nothing
+touched, says so -- that being the signature of a miswired pin or a wrong
+active level. `buttons` on the console dumps the raw and debounced masks per
+pin, which is the wiring check.
+
+Noted for the RP2350B: the ADC is on GPIO40-47, so GPIO26-29 are ordinary
+digital pins here. On an RP2350A they would not be.
+
+Cost: `play.uf2` 159,232 -> 165,888 bytes. Host tests 17 suites, `buttons`
+adding 60 checks and `cd_seek` 143.
+
+Not yet verified on hardware: all of it. One test needed fixing during the
+run, and it was the test and not the code -- `SEC(100)` is 7500 sectors while
+one second at the top seek tier is 9600, so the fixture had an impossible
+range.
+
+## C2 error pointers: checking the drive's own work
+
+Everything verified so far proved that the bytes the drive handed over arrived
+intact. The full-track CRC-32 matching cdparanoia at `f5856720`, the
+`cdcmp.py` comparison at LBA 1000, the identical checksum either side of the
+EPX patch -- all of it is about faithful transport. None of it says the drive
+read the disc correctly in the first place.
+
+A CD's only protection is CIRC, applied inside the drive. When CIRC cannot
+correct a symbol the drive conceals it, interpolating between neighbours, and
+hands over audio that looks perfectly healthy. Our CRC would checksum the
+interpolated result and report success. The `0 silenced` in `stats` counts
+*our* substitutions for sectors we could not read at all -- it has never had
+anything to say about what the drive quietly patched up.
+
+C2 error pointers close that gap. `READ CD` can return 294 bytes per sector
+alongside the audio, one bit for each of the 2352 bytes, set when that byte was
+not recoverable.
+
+### What the standard actually says
+
+Worth reading rather than remembering, because three details matter and two of
+them are easy to get wrong. From MMC (X3T10/1048D, 26 April 1997):
+
+Table 34 gives byte 9 of the CDB as `SYNC | Header Codes | User Data | EDC &
+ECC | Error Field | Reserved` -- bit 7, bits 6-5, bit 4, bit 3, bits 2-1, bit
+0. The existing `cdb[9] = 0x10` was the User Data bit; C2 is `|= 0x02`.
+
+Table 36 defines the Error field. `01b` is "C2 error block data", and spells
+out the bit order:
+
+> There will be one bit for each byte in error in the sector (2352 total). The
+> bit ordering is from the most significant bit to the least significant bit
+> in each byte. The first bytes in the sector will be the first bits/bytes in
+> the data stream.
+
+MSB first, which is the opposite of the usual little-endian habit. Get it
+backwards and the reports stay plausible -- the right *number* of bad bytes, in
+the wrong places -- so nothing downstream would ever notice. It gets its own
+test.
+
+`10b` would add a Block Error Byte and a pad byte. Not used: that byte is only
+the logical OR of the 294, and carrying two sources of the same truth is worse
+than walking the block ourselves.
+
+### The trap
+
+The third detail is the one that changed the design. Table 36, same paragraph:
+
+> If the drive does not support the C2 pointers (as reported in the mode sense
+> capabilities page) the data returned shall be zero filled.
+
+A drive with no C2 support returns 294 zero bytes. That is byte for byte
+identical to a flawless sector. The command succeeds, the status is good,
+nothing is reported anywhere. Build the feature without checking the capability
+and the player shows a perfect error rate forever while measuring nothing at
+all -- the same shape of silent success as the drive read cache defeating a
+naive double-read.
+
+The only honest answer is Mode Page 2Ah byte 5 bit 4, "C2 Pointers are
+Supported". So `disc.c` now issues a `MODE SENSE (10)` for page 2Ah once per
+drive -- a drive property, not a disc property -- from the idle poller rather
+than chained onto the TOC read, so there is no ordering to get wrong and a
+failure simply retries on the next tick. Every malformed, truncated or missing
+response lands on "no C2": `cd_c2_from_mode_page()` returns false for
+uncertainty, and the caller must treat that exactly like an answer of no. An
+uncertain answer has to fail closed, because the data itself can never settle
+it.
+
+`cd_c2_stats_t` keeps the `supported` flag in the same struct as the counters
+for the same reason. Printing "0 sectors flagged" without saying whether the
+drive can flag anything is the failure mode, so the type makes it awkward.
+
+### The ceiling moves, and lands in the same place
+
+With C2 the stride is 2352 + 294 = 2646, so fewer sectors fit under the
+65535-byte transfer ceiling that `msc_host.c`'s unchecked `uint16_t` cast
+imposes. 24 x 2646 = 63504, and 25 would be 66150.
+
+63504 is exactly what 27 x 2352 came to. 2646/2352 is 9/8, and 24 x 9 and
+27 x 8 are both 216, so the largest useful transfer is the same size either
+way and only the sector count changes. The staging buffer did not have to grow
+by a byte -- there is a `_Static_assert` saying so, rather than a comment
+hoping so.
+
+`submit_next_chunk()` clamps the preference to whichever ceiling applies, so
+toggling C2 cannot leave a stale over-size `chunk` setting behind, and the
+completion path latches the stride it was issued with rather than reading it
+live -- otherwise toggling the setting mid-command would make the completion
+mis-slice the buffer it was handed.
+
+### What it does and does not do yet
+
+The C2 block sits immediately after each sector's 2352 audio bytes. It is
+counted and dropped: the ring still holds audio only, so nothing downstream
+has to know C2 was ever asked for. A `SEVERE` verdict -- 8 or more consecutive
+bytes, or more than 32 in a sector -- gets a line on the console, because that
+is a sector the drive could not fully recover going into the buffer to be
+played as-is.
+
+Acting on the verdict is deliberately not in this change. Using it to trigger
+a re-read is the obvious next step and a change to the retry policy, which
+deserves its own measurement rather than riding along with the plumbing. The
+severity thresholds are named constants chosen by reasoning about audibility,
+not by measurement, because nothing here has met a damaged disc yet.
+
+### Verification
+
+Host side: 107 new checks in `tests/test_cd_c2.c`, green on the first run. The
+bit order from both ends and across byte boundaries, runs that span whole
+`0xFF` bytes and runs that end exactly at the end of the sector, the severity
+thresholds either side of their limits, and -- the ones that matter most --
+every malformed Mode Page 2Ah failing closed: short buffer, missing page, page
+truncated mid-way, page too short to reach byte 5, a block descriptor in front
+of the page, and a block descriptor length that runs off the end.
+
+Firmware builds clean, 165888 -> 171520 bytes.
+
+One spec detail is not stated in the document at all: the order of the fields
+*within* a returned sector. Every implementation puts the 2352 audio bytes
+first and the C2 block after, and that is what the code assumes -- but an
+assumption that would silently shift every sample 294 bytes out of phase is
+not one to leave on "everyone does it this way".
+
+So `dump` in sector_read learned to ask for C2 and strip it again before the
+checksum. That makes the same range produce an *identical* crc32 with C2 on
+and off if and only if the layout is as assumed, and it keeps tools/cdcmp.py
+working unchanged. Measured on the AliExpress DVD-ROM at LBA 1000:
+
+    dump: C2 0/16 sectors flagged, 0 bytes
+    DUMP-BEGIN lba=1000 sectors=16 bytes=37632 crc32=d22a3ab9 c2=yes
+    DUMP-END crc32=d22a3ab9 c2=yes
+
+against `crc32=d22a3ab9` with `c2=no`. Three things at once: `bytes=37632` is
+16 x 2352, so the 294-byte blocks really were found and removed; the checksum
+is bit-identical to the plain read, so the audio was sliced in the right
+place; and the drive answered a 2646-byte-stride command at all. Layout
+confirmed by measurement rather than by convention.
+
+`c2=yes|no` is printed in the DUMP framing itself, unconditionally, and that
+was a lesson. The first run of this test *appeared* to pass -- matching
+checksums -- while C2 was never enabled, because `c2 on` had silently parsed
+as a bare `c2` (see below). A matching checksum is consistent with two very
+different stories, and the evidence for which one happened must travel with
+the result instead of being a separate line somebody has to notice.
+
+### Two bugs this found, neither of them in the C2 code
+
+**The probe restarted the host stack in a loop.** Raising the MODE SENSE
+allocation to a flat 192 bytes made the drive stall the data phase instead of
+short-transferring -- exactly the trap already written down a few lines above
+`issue_toc_header()`, about READ TOC. The command timed out, the timeout set
+`wedge_suspect`, the next command was refused, the stack restarted, the drive
+re-enumerated, the TOC was re-read, and the probe fired again. Forever.
+
+`caps_probed` was supposed to prevent a second attempt, but it is latched in
+the completion handler and a timeout never reaches one. The first fix added an
+attempt counter and was still wrong: the restart detaches the drive, and the
+detach path clears per-drive state, so the counter reset on exactly the cycle
+it existed to break. There are now two bounds -- two attempts per drive and
+four per power cycle, the latter resettable only by `c2 retry` -- and page 2Ah
+is read in two steps like the TOC, header first for the length. The probe also
+waits for CD_MEDIA_READY now, rather than interrogating a drive that is still
+spinning up.
+
+**`word_is()` in sector_read.c never matched a second keyword.** It advanced
+past the matched word but left the cursor on the following space, so `c2 on`
+read as a bare `c2`. play.c had already found and fixed this when `cdtext raw`
+was added; sector_read.c kept the old copy because nothing in it took a keyword
+argument until now. That is what made a passing test meaningless.
+
+### Showing read accuracy
+
+Counting flagged *bytes* turned out to be the wrong headline. Four of them
+might be one ruined sample or four separate ones, which is a difference a
+listener would care about and the byte count cannot express. So `cd_c2` also
+counts stereo frames: one frame is one 16-bit sample per channel, four bytes,
+and 2352/4 = 588 per sector -- which `cd_audio.h` already named
+`CD_FRAMES_PER_SECTOR`, so it is aliased with a `_Static_assert` rather than
+defined twice.
+
+The frame count is cheap to get exactly right. Four bytes to a frame and eight
+bits to a C2 byte means each C2 byte covers exactly two whole frames, the high
+nibble one and the low nibble the next, and no frame ever straddles a byte
+boundary. So it is a nibble test, not a bit walk. That claim is worth a test
+rather than a comment: flagging byte 3 and byte 4 -- adjacent bytes, different
+frames, same C2 byte -- must report two frames, and one flagged byte in each
+of the 588 frames must report all 588 from a quarter of the bytes.
+
+Frames convert straight to time, which is what makes the console figure
+readable:
+
+    c2: 15000 sectors checked = 3:20 of audio, 8820000 samples
+    c2: 0 samples concealed -- nothing the drive read was
+    c2: unrecoverable, so the audio is as the disc records it
+
+The denominator is spelled out rather than reduced to a percentage. At these
+rates a percentage is all nines and tells nobody anything, whereas "3 samples
+in 8,820,000" is a fact a person can weigh. When something is flagged the line
+gives samples, the duration they represent in tenths of a millisecond, and a
+ppm rate.
+
+On the panel it is a footer readout, right-aligned in the gap between
+"TRACK n OF m" and the BUF meter -- about 90 px that was already free. It has
+**three** states, and the third is the entire point:
+
+| state | shows |
+|---|---|
+| C2 supported, enabled, sectors seen, nothing flagged | `VERIFIED` |
+| ...with frames flagged | `42 CONC` |
+| C2 off, unsupported, or nothing read yet | nothing at all |
+
+A two-state indicator here would be a lie. A drive with no C2 support returns
+a zero-filled block, so "nothing was flagged" and "nothing was checked" are
+byte-for-byte identical in the data -- and a panel that showed a tick for the
+second would be reassuring with great confidence and no basis. `c2_checked`
+exists to carry that distinction into the renderer, and the panel test asserts
+there is no ink in that region at all when it is false.
+
+The word is "VERIFIED" rather than "BIT PERFECT" deliberately. What C2 proves
+is that nothing the drive read was unrecoverable, which is a statement about
+concealment -- strong, and still the claim no 1x transport can make, because
+acting on C2 needs time the real-time path does not have. It is not a
+guarantee about every bit on the disc, and the panel should not imply one.
+
+Adding the two fields also broke `panel_render()`'s positional initialiser for
+`panel_status_t`, which was the warning doing its job: a positional list of a
+dozen fields is one reordering away from silently assigning the wrong things.
+It is designated now.
+
+### Still outstanding
+
+The detector has never fired. `0/16 flagged` on a healthy disc shows it does
+not invent errors and that the whole path runs, but not that it can report one
+-- and by the standard `cdcmp.py` set, a clean report means nothing until the
+thing has been shown able to fail. That needs a disc with real damage. The
+severity thresholds are guesses until then.

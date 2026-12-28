@@ -54,6 +54,7 @@
 #include <string.h>
 
 #include "pico/multicore.h"
+#include "hardware/gpio.h"
 #include "pico/stdlib.h"
 #include "hardware/clocks.h"
 #include "hardware/sync.h"
@@ -66,6 +67,7 @@
 
 #include "board_init.h"
 #include "cd_audio.h"
+#include "cd_c2.h"
 #include "cd_cdb.h"
 #include "cd_msf.h"
 #include "cd_player.h"
@@ -76,6 +78,10 @@
 #include "disc.h"
 #include "msc_atapi.h"
 #include "i2s.h"
+#include "buttons.h"
+#include "cd_seek.h"
+#include "panel.h"
+#include "sh1122.h"
 #include "ssd1306.h"
 #include "ui.h"
 
@@ -224,6 +230,26 @@ static uint32_t in_flight_sectors;
 static uint32_t chunk_pref = CD_READ_DEFAULT_SECTORS_PER_CMD;
 
 /*
+ * C2 error pointers. `c2_want` is the setting; whether C2 is actually asked
+ * for is `c2_active()`, which also requires the drive to have said it can.
+ *
+ * On by default, because the cost is 12.5% more bytes over USB at a 17% duty
+ * cycle and the benefit is knowing whether the audio is real. The sampling is
+ * free of the audio path either way: the C2 block is read, counted, and
+ * dropped. Nothing but the counters depends on it yet -- using it to trigger
+ * a re-read is the obvious next step, and deliberately not in this change.
+ */
+static bool c2_want = true;
+static cd_c2_stats_t c2_stats;
+
+/* The stride the in-flight command was issued with. Latched per command, not
+ * read live, so that toggling the setting or replugging the drive mid-command
+ * cannot make the completion mis-slice the buffer it is handed. */
+static uint32_t in_flight_stride = CD_SECTOR_BYTES;
+
+static bool c2_active(void) { return c2_want && disc_c2_supported(); }
+
+/*
  * Span generation, bumped every time the span changes.
  *
  * `next`, `prev` and `play <n>` can all be typed while a READ CD is in flight.
@@ -282,6 +308,13 @@ static uint32_t fill_since_ms;  /* start of the current episode */
 /* One READ CD command's worth of sectors, sized to the hard ceiling so
  * chunk_pref can be raised at runtime. */
 static uint8_t stage[CD_READ_MAX_SECTORS_PER_CMD * CD_SECTOR_BYTES];
+
+/* Asking for C2 does not need a bigger staging buffer, which is a genuine
+ * coincidence worth stating: 24 * 2646 and 27 * 2352 are both 63504 bytes,
+ * because 2646/2352 is 9/8 and 24*9 == 27*8. Only the sector count changes. */
+_Static_assert(CD_READ_MAX_SECTORS_PER_CMD_C2 * CD_READ_SECTOR_STRIDE_C2 <=
+                   sizeof(stage),
+               "the staging buffer cannot hold a full C2 chunk");
 
 /* Substituted for a sector that will not read (section 6). */
 static const uint8_t silence[CD_SECTOR_BYTES] = {0};
@@ -484,6 +517,18 @@ static void submit_next_chunk(uint32_t now) {
     uint32_t remaining = span_end - lba_next;
     uint32_t pref = (lba_next < isolate_until_lba) ? 1u : chunk_pref;
 
+    /* With C2 the stride is 2646, so fewer sectors fit under the same
+     * 65535-byte transfer ceiling: 24 rather than 27. Clamping here rather
+     * than when `chunk` is typed keeps one rule in one place, and means
+     * toggling C2 cannot leave a stale over-size preference behind. */
+    const uint32_t stride = c2_active() ? CD_READ_SECTOR_STRIDE_C2
+                                        : (uint32_t)CD_SECTOR_BYTES;
+    const uint32_t ceiling = c2_active() ? CD_READ_MAX_SECTORS_PER_CMD_C2
+                                         : CD_READ_MAX_SECTORS_PER_CMD;
+    if (pref > ceiling) {
+        pref = ceiling;
+    }
+
     uint32_t n = cd_read_plan_chunk(remaining, cd_ring_free(), pref);
     if (n == 0) {
         return; /* ring full, or nothing left: not an error */
@@ -498,9 +543,9 @@ static void submit_next_chunk(uint32_t now) {
     }
 
     uint8_t cdb[16];
-    size_t cdb_len = cd_cdb_read_cd(cdb, lba_next, n);
+    size_t cdb_len = cd_cdb_read_cd(cdb, lba_next, n, c2_active());
 
-    if (!disc_submit(cdb, cdb_len, stage, n * CD_SECTOR_BYTES, chunk_done, NULL)) {
+    if (!disc_submit(cdb, cdb_len, stage, n * stride, chunk_done, NULL)) {
         /* Normally transient -- slot busy, or EPX in use -- so retry next
          * loop. The time bound in play_task() is what catches the case where
          * it is not transient at all. */
@@ -513,6 +558,7 @@ static void submit_next_chunk(uint32_t now) {
     }
     submit_failing = false;
     in_flight_sectors = n;
+    in_flight_stride = stride;
     in_flight_gen = span_gen;
     stat_cmds++;
 }
@@ -528,9 +574,31 @@ static void submit_next_chunk(uint32_t now) {
  */
 static uint32_t accept_sectors(uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
-        if (!cd_ring_push(stage + (size_t)i * CD_SECTOR_BYTES)) {
+        const uint8_t *sector = stage + (size_t)i * in_flight_stride;
+        if (!cd_ring_push(sector)) {
             lba_next += i;
             return i;
+        }
+        /* The C2 block sits immediately after this sector's 2352 audio bytes.
+         * It is folded into the counters and dropped: the ring holds audio
+         * only, so nothing downstream has to know C2 was ever asked for. */
+        if (in_flight_stride != (uint32_t)CD_SECTOR_BYTES) {
+            /* A C2 stride means the drive reported support, which the probe
+             * may only have confirmed after this span started -- it runs
+             * before the first TUR, so in practice long before any disc is
+             * playable, but the flag has to agree with the data regardless. */
+            c2_stats.supported = true;
+            const cd_c2_verdict_t v = cd_c2_stats_add(
+                &c2_stats, sector + CD_SECTOR_BYTES, lba_next + i);
+            if (v == CD_C2_SEVERE) {
+                /* Rare by construction, and the one case worth a line: a
+                 * sector the drive could not fully recover has gone into the
+                 * buffer and will be played as-is. */
+                ASYNC_PRINTF("play: C2 flagged %u bytes at LBA %lu (run %u)\n",
+                             cd_c2_count(sector + CD_SECTOR_BYTES),
+                             (unsigned long)(lba_next + i),
+                             cd_c2_worst_run(sector + CD_SECTOR_BYTES));
+            }
         }
     }
     lba_next += n;
@@ -547,7 +615,7 @@ static void chunk_done(bool ok, uint8_t csw_status, uint32_t residue, void *ctx)
         return; /* the span changed under this command; its data is stale */
     }
 
-    uint32_t asked_bytes = in_flight_sectors * CD_SECTOR_BYTES;
+    uint32_t asked_bytes = in_flight_sectors * in_flight_stride;
 
     if (ok && residue == 0) {
         (void)accept_sectors(in_flight_sectors);
@@ -561,7 +629,7 @@ static void chunk_done(bool ok, uint8_t csw_status, uint32_t residue, void *ctx)
 
     /* Short transfer, good status: keep the whole sectors that arrived. */
     if (ok && residue < asked_bytes) {
-        uint32_t whole = (asked_bytes - residue) / CD_SECTOR_BYTES;
+        uint32_t whole = (asked_bytes - residue) / in_flight_stride;
         stat_short_xfers++;
         printf("play: short transfer at LBA %lu (%lu of %lu sectors)\n",
                (unsigned long)lba_next, (unsigned long)whole,
@@ -743,7 +811,20 @@ static void transport_stop(const char *why) {
 }
 
 /* Begin a span at `track`. Discards whatever was buffered. */
-static bool transport_play(uint8_t track) {
+/*
+ * Start a span. `start_override`, when non-NULL, replaces the track's own
+ * start LBA -- which is how seek commits: the position readout is
+ * span_start + ring.popped, so moving span_start moves the player. The span
+ * END is left alone, because a seek changes where playback resumes and not
+ * how much of the disc is left.
+ *
+ * A pointer rather than a sentinel value, because 0 is a perfectly good LBA
+ * on track 1 and "no override" has to be distinguishable from "the very
+ * beginning".
+ */
+static void transport_resume(void);
+
+static bool transport_play_from(uint8_t track, const uint32_t *start_override) {
     if (!disc_has_toc()) {
         printf("play: no TOC yet (is a disc loaded?)\n");
         return false;
@@ -754,6 +835,14 @@ static bool transport_play(uint8_t track) {
     if (!cd_player_span(toc, track, &start, &end)) {
         printf("play: track %u is not playable audio\n", track);
         return false;
+    }
+    if (start_override != NULL) {
+        if (*start_override < start || *start_override >= end) {
+            printf("play: LBA %lu is outside track %u's span\n",
+                   (unsigned long)*start_override, track);
+            return false;
+        }
+        start = *start_override;
     }
 
     /* Silence the consumer before touching the ring indices. */
@@ -779,6 +868,7 @@ static bool transport_play(uint8_t track) {
     in_flight_sectors = 0;
     stat_cmds = stat_sectors_bad = stat_retries = stat_short_xfers = 0;
     stat_submit_fails = stat_bad_run_max = 0;
+    cd_c2_stats_reset(&c2_stats, disc_c2_supported());
     /* IDLE, not FILLING: the first policy call then counts the opening burst
      * like any other, instead of the span starting mid-episode with no
      * start time recorded. */
@@ -801,6 +891,36 @@ static bool transport_play(uint8_t track) {
     printf("play: track %u, LBA %lu..%lu (%s of audio to the end of the span)\n",
            track, (unsigned long)start, (unsigned long)end, len);
     return true;
+}
+
+static bool transport_play(uint8_t track) {
+    return transport_play_from(track, NULL);
+}
+
+/*
+ * What bare `play` and the play button both mean. Factored out so the panel
+ * and the console cannot drift: resume if paused, otherwise start at the
+ * first audio track.
+ */
+static void transport_play_or_resume(void) {
+    if (state == ST_PAUSED) {
+        transport_resume();
+        return;
+    }
+    if (state == ST_PLAYING || state == ST_PREROLL) {
+        printf("play: already playing\n");
+        return;
+    }
+    if (!disc_has_toc()) {
+        printf("play: no TOC yet (is a disc loaded?)\n");
+        return;
+    }
+    const uint8_t first = cd_player_first_audio(disc_toc());
+    if (first == CD_PLAYER_NO_TRACK) {
+        printf("play: no audio tracks on this disc\n");
+        return;
+    }
+    (void)transport_play(first);
 }
 
 static void transport_pause(void) {
@@ -881,6 +1001,187 @@ static void transport_skip(bool forward) {
     (void)transport_play(target);
 }
 
+/* --- Transport buttons (core 0) ----------------------------------------- */
+
+/*
+ * Seven buttons on GPIO25..31. Debouncing and the seek rate ramp are pure and
+ * tested in buttons.c and cd_seek.c; what lives here is the GPIO half and the
+ * dispatch.
+ *
+ * ---------------------------------------------------------------------------
+ * How seek works, and why it is not what a CD player does
+ * ---------------------------------------------------------------------------
+ *
+ * A conventional transport scans audibly, because its read rate IS its
+ * playback rate. Here, committing a new position means resetting the ring and
+ * pre-rolling it again -- about two seconds of drive work. Doing that per
+ * step would make the button useless.
+ *
+ * So holding seek moves a cursor with the audio silent and the display
+ * following it, and the span is rebuilt exactly once, on release. One ring
+ * reset for the whole gesture.
+ *
+ * Releasing always plays, even if the player was paused when the gesture
+ * started: letting go of a seek button is an unambiguous "go from here", and
+ * having it sometimes land in pause would be worse than the small
+ * inconsistency with the `pause` command.
+ */
+
+/* One register read samples all seven at the same instant, which matters for
+ * simultaneous presses; it only works while they fit in the low 32 GPIOs. */
+#if (PICO_MEDIA_BTN_BASE_PIN + BTN_COUNT) > 32
+#error "button pins must lie within GPIO0..31 for the single-read sample"
+#endif
+#define BTN_MASK ((uint8_t)((1u << BTN_COUNT) - 1u))
+
+static btn_state_t btn_state;
+static bool scrubbing;
+static cd_seek_t scrub;
+static uint32_t scrub_last_ms;
+static uint32_t scrub_low, scrub_high;
+static uint64_t stat_button_presses;
+
+static void controls_init(void) {
+    for (unsigned i = 0; i < (unsigned)BTN_COUNT; i++) {
+        const unsigned pin = (unsigned)PICO_MEDIA_BTN_BASE_PIN + i;
+        gpio_init(pin);
+        gpio_set_dir(pin, GPIO_IN);
+#if PICO_MEDIA_BTN_ACTIVE_LOW
+        gpio_pull_up(pin);
+#else
+        gpio_pull_down(pin);
+#endif
+    }
+    btn_init(&btn_state);
+}
+
+/* Raw levels as a btn_id_t-ordered mask where 1 means PRESSED. Inverting here
+ * is what keeps buttons.c from needing to know how the switches are wired. */
+static uint8_t controls_raw(void) {
+    const uint32_t all = gpio_get_all();
+    uint8_t m = (uint8_t)((all >> PICO_MEDIA_BTN_BASE_PIN) & BTN_MASK);
+#if PICO_MEDIA_BTN_ACTIVE_LOW
+    m = (uint8_t)(~m & BTN_MASK);
+#endif
+    return m;
+}
+
+/* Where the UI should say we are: the scrub cursor while seeking, the real
+ * playback position otherwise. */
+static uint32_t display_lba(void) {
+    return scrubbing ? scrub.lba : playing_lba();
+}
+
+static void scrub_begin(uint32_t now) {
+    const cd_toc_t *toc = pos_toc();
+    uint32_t lo = 0, hi = 0;
+    const uint8_t first = cd_player_first_audio(toc);
+    if (first == CD_PLAYER_NO_TRACK || !cd_player_span(toc, first, &lo, &hi)) {
+        return;
+    }
+    /* The whole audio area, not the current track: holding seek past the end
+     * of a track should run into the next one. */
+    scrub_low = lo;
+    scrub_high = (hi > lo) ? hi - 1u : lo;
+
+    /* Silence without the console chatter transport_pause() would produce on
+     * every gesture. The producer keeps filling, as when paused. */
+    if (state == ST_PLAYING || state == ST_PREROLL) {
+        audio_mode = AUDIO_SILENT;
+        __dmb();
+        state = ST_PAUSED;
+    }
+    cd_seek_begin(&scrub, playing_lba());
+    scrub_last_ms = now;
+    scrubbing = true;
+}
+
+static void scrub_commit(void) {
+    if (!scrubbing) {
+        return;
+    }
+    scrubbing = false;
+    const cd_toc_t *toc = pos_toc();
+    uint8_t track = cd_player_track_at(toc, scrub.lba);
+    if (track == CD_PLAYER_NO_TRACK) {
+        track = span_track;
+    }
+    char pos[16];
+    cd_format_mmss(cd_player_track_offset(toc, track, scrub.lba), pos,
+                   sizeof(pos));
+    printf("seek: track %u at %s\n", track, pos);
+    (void)transport_play_from(track, &scrub.lba);
+}
+
+static void controls_task(uint32_t now) {
+    btn_events_t ev;
+    btn_poll(&btn_state, controls_raw(), now, &ev);
+    for (unsigned i = 0; i < (unsigned)BTN_COUNT; i++) {
+        if (ev.pressed & (uint8_t)(1u << i)) {
+            stat_button_presses++;
+        }
+    }
+
+    const uint8_t seek_bits = BTN_BIT(BTN_SEEK_FWD) | BTN_BIT(BTN_SEEK_REV);
+
+    /* A transport button cancels a gesture in progress rather than letting the
+     * release commit a position the user has just overridden. */
+    if (scrubbing && (ev.pressed & (uint8_t)~seek_bits) != 0u) {
+        scrubbing = false;
+    }
+
+    if (ev.pressed & seek_bits) {
+        if (state != ST_STOPPED && disc_has_toc() && !scrubbing) {
+            scrub_begin(now);
+        }
+    }
+
+    if (scrubbing) {
+        const bool fwd = (ev.held & BTN_BIT(BTN_SEEK_FWD)) != 0u;
+        const bool rev = (ev.held & BTN_BIT(BTN_SEEK_REV)) != 0u;
+        if (fwd != rev) { /* both down: hold position rather than pick one */
+            const btn_id_t id = fwd ? BTN_SEEK_FWD : BTN_SEEK_REV;
+            const uint32_t rate = cd_seek_rate(btn_held_ms(&btn_state, id, now));
+            (void)cd_seek_step(&scrub, fwd, rate,
+                               (uint32_t)(now - scrub_last_ms), scrub_low,
+                               scrub_high);
+        }
+        scrub_last_ms = now;
+        /* Commit when the LAST seek button comes up, so rolling one onto the
+         * other does not end the gesture mid-way. */
+        if ((ev.released & seek_bits) != 0u && (ev.held & seek_bits) == 0u) {
+            scrub_commit();
+        }
+    }
+
+    if (ev.pressed & BTN_BIT(BTN_PLAY)) {
+        transport_play_or_resume();
+    }
+    if (ev.pressed & BTN_BIT(BTN_STOP)) {
+        if (state == ST_STOPPED) {
+            printf("play: already stopped\n");
+        } else {
+            transport_stop("stop button");
+        }
+    }
+    if (ev.pressed & BTN_BIT(BTN_PAUSE)) {
+        /* The button toggles where the command does not: a physical pause key
+         * that refuses to un-pause would be a fault, but `pause` on the
+         * console saying "not playing" is useful feedback. */
+        if (state == ST_PAUSED) {
+            transport_resume();
+        } else {
+            transport_pause();
+        }
+    }
+    if (ev.pressed & BTN_BIT(BTN_PREV)) {
+        transport_skip(false);
+    }
+    if (ev.pressed & BTN_BIT(BTN_NEXT)) {
+        transport_skip(true);
+    }
+}
+
 /* --- The playback loop -------------------------------------------------- */
 
 /* --- Display (core 0) --------------------------------------------------- */
@@ -903,6 +1204,19 @@ static void transport_skip(bool forward) {
 
 static ssd1306_fb_t oled;
 static uint32_t next_ui_ms;
+
+/*
+ * The product display. Rendered on its own, faster cadence: the spin icon
+ * steps once per render, and at the 200 ms the diagnostic panel uses a
+ * three-spoke disc takes 2.4 s to come round, which reads as stuttering
+ * rather than turning. 100 ms also keeps the big elapsed-time digits from
+ * visibly lagging the audio.
+ */
+#define PANEL_INTERVAL_MS 100
+
+static sh1122_fb_t screen;
+static uint32_t next_panel_ms;
+static uint8_t spin_phase;
 
 static ui_phase_t ui_phase(void) {
     switch (state) {
@@ -966,6 +1280,81 @@ static void ui_task(uint32_t now) {
     ui_status_t st;
     ui_build(&st);
     ui_render(&oled, &st);
+}
+
+/*
+ * What the disc icon shows. Deliberately not derived from the transport
+ * phase: `disc_busy()` is true only while a READ CD is actually outstanding,
+ * which during playback is the 17% of the time the drive is refilling the
+ * ring. So the icon turns while the drive works and sits still in the gaps --
+ * which is what was asked for, and happens to be an honest picture of how
+ * little of the time this architecture needs the drive at all.
+ */
+static panel_disc_t panel_disc_state(void) {
+    if (!disc_present()) {
+        return PANEL_DISC_ABSENT;
+    }
+    const cd_media_status_t m = disc_media_status();
+    if (m == CD_MEDIA_ABSENT || m == CD_MEDIA_TRAY_OPEN) {
+        return PANEL_DISC_ABSENT;
+    }
+    if (!disc_ready()) {
+        return PANEL_DISC_SPINNING; /* spinning up, or reading the TOC */
+    }
+    return disc_busy() ? PANEL_DISC_SPINNING : PANEL_DISC_STILL;
+}
+
+static void panel_build(panel_status_t *st) {
+    const cd_toc_t *toc = pos_toc();
+    *st = (panel_status_t){0};
+    st->phase = ui_phase();
+    st->disc = panel_disc_state();
+    st->lid_open = disc_present() && disc_media_status() == CD_MEDIA_TRAY_OPEN;
+    st->spin_phase = spin_phase;
+    st->track_count = cd_player_audio_count(toc);
+
+    if (state != ST_STOPPED) {
+        const uint32_t lba = display_lba();
+        st->track = cd_player_track_at(toc, lba);
+        st->elapsed_sectors = cd_player_track_offset(toc, st->track, lba);
+        st->length_sectors = cd_player_track_length(toc, st->track);
+        const cd_text_t *txt = disc_text();
+        if (txt != NULL) {
+            st->title = cd_text_track_title(txt, st->track);
+        }
+    } else {
+        st->track = cd_player_first_audio(toc);
+    }
+
+    st->ring_permille = (uint16_t)cd_ring_fill_permille();
+
+    /*
+     * Only claim a verified read when one actually happened: C2 supported by
+     * the drive, enabled here, and at least one sector examined. Anything
+     * less and the panel stays silent rather than showing a reassuring tick
+     * it has not earned -- see cd_c2.h for why the data cannot be trusted to
+     * answer this on its own.
+     */
+    st->c2_checked = c2_active() && c2_stats.supported &&
+                     c2_stats.sectors_seen > 0u;
+    st->c2_bad_frames = (c2_stats.frames_flagged > 0xFFFFFFFFu)
+                            ? 0xFFFFFFFFu
+                            : (uint32_t)c2_stats.frames_flagged;
+}
+
+static void panel_task(uint32_t now) {
+    if ((int32_t)(now - next_panel_ms) < 0) {
+        return;
+    }
+    next_panel_ms = now + PANEL_INTERVAL_MS;
+    panel_status_t st;
+    panel_build(&st);
+    /* Advance only while the disc is turning, so a still icon is genuinely
+     * still rather than frozen at whatever angle the last read left it. */
+    if (st.disc == PANEL_DISC_SPINNING) {
+        spin_phase = (uint8_t)((spin_phase + 1u) % PANEL_SPIN_STEPS);
+    }
+    panel_render(&screen, &st);
 }
 
 static void play_task(void) {
@@ -1229,6 +1618,29 @@ static void cmd_status(void) {
            disc_present() ? "present" : "absent",
            disc_ready() ? "ready" : "not ready");
     printf("chunk       %lu sectors per command\n", (unsigned long)chunk_pref);
+    if (!disc_c2_probed()) {
+        printf("c2          %s, drive not asked yet\n",
+               c2_want ? "wanted" : "off");
+    } else if (!disc_c2_supported()) {
+        /* Said plainly, because the alternative is a clean-looking zero. */
+        printf("c2          unavailable: this drive does not report C2\n");
+    } else if (!c2_want) {
+        printf("c2          off (drive supports it)\n");
+    } else if (c2_stats.sectors_seen == 0u) {
+        printf("c2          on, no sectors read yet\n");
+    } else {
+        printf("c2          %lu/%lu sectors flagged, %lu severe,"
+               " %llu bytes\n",
+               (unsigned long)c2_stats.sectors_flagged,
+               (unsigned long)c2_stats.sectors_seen,
+               (unsigned long)c2_stats.sectors_severe,
+               (unsigned long long)c2_stats.bytes_flagged);
+        if (c2_stats.worst_run != 0u) {
+            printf("c2 worst    %lu consecutive bytes at LBA %lu\n",
+                   (unsigned long)c2_stats.worst_run,
+                   (unsigned long)c2_stats.worst_lba);
+        }
+    }
     printf("drive state %s (watermarks %u%%/%u%%, %lu..%lu sectors)\n",
            drive_str(), (unsigned)water_low_pct, (unsigned)water_high_pct,
            (unsigned long)((uint64_t)cd_ring_usable() * water_low_pct / 100u),
@@ -1411,6 +1823,54 @@ static void cmd_tray(bool load) {
     printf("%s: asking the drive...\n", what);
 }
 
+/*
+ * Wiring check. The raw mask is what the pins actually read after inversion,
+ * so with nothing pressed it should be 0x00 -- anything else means a pin is
+ * stuck, miswired, or the active level is set the wrong way round in
+ * boards/rp2350_media_dev.h.
+ */
+static void cmd_buttons(void) {
+    const uint8_t raw = controls_raw();
+    printf("buttons: GPIO%u..%u, active %s, raw 0x%02x, debounced 0x%02x\n",
+           (unsigned)PICO_MEDIA_BTN_BASE_PIN,
+           (unsigned)PICO_MEDIA_BTN_BASE_PIN + (unsigned)BTN_COUNT - 1u,
+           PICO_MEDIA_BTN_ACTIVE_LOW ? "low" : "high", raw, btn_state.stable);
+    for (unsigned i = 0; i < (unsigned)BTN_COUNT; i++) {
+        printf("  GPIO%-2u %-9s %s\n", (unsigned)PICO_MEDIA_BTN_BASE_PIN + i,
+               btn_name((btn_id_t)i),
+               (raw & (1u << i)) ? "PRESSED" : "-");
+    }
+    printf("  %llu presses since boot\n",
+           (unsigned long long)stat_button_presses);
+    if (scrubbing) {
+        printf("  seeking: LBA %lu in [%lu..%lu]\n", (unsigned long)scrub.lba,
+               (unsigned long)scrub_low, (unsigned long)scrub_high);
+    }
+}
+
+static void cmd_panel(void) {
+    char row[SH1122_WIDTH + 1];
+    panel_status_t st;
+    panel_build(&st);
+    panel_render(&screen, &st);
+    printf("panel: %s, disc %s, lid %s, dirty bands 0x%02x\n",
+           ui_phase_word(st.phase),
+           st.disc == PANEL_DISC_ABSENT    ? "absent"
+           : st.disc == PANEL_DISC_SPINNING ? "spinning"
+                                            : "still",
+           st.lid_open ? "OPEN" : "shut",
+           sh1122_fb_dirty_mask(&screen));
+    for (int y = 0; y < SH1122_HEIGHT; y++) {
+        sh1122_fb_row_str(&screen, y, row, sizeof(row));
+        printf("|%s|\n", row);
+    }
+    printf("sh1122: SPI%d at %lu Hz, %s\n", PICO_MEDIA_OLED_SPI,
+           (unsigned long)sh1122_clock_hz(),
+           sh1122_present() ? "initialised" : "not initialised");
+    printf("        4-wire SPI is write-only, so this says nothing about a\n"
+           "        panel being connected. The dump above is the truth.\n");
+}
+
 static void cmd_screen(void) {
     char row[SSD1306_WIDTH + 1];
     ui_status_t st;
@@ -1452,14 +1912,118 @@ static void cmd_help(void) {
         "  stall <seconds>   stop reading, to prove the buffer carries playback\n"
         "  mon               toggle the periodic status line\n"
         "  screen            print what the OLED is showing, as text\n"
+        "  panel             print what the 256x64 display is showing\n"
+        "  buttons           show the transport buttons and their wiring\n"
         "  cdtext [raw]      show CD-Text; `raw` also lists the packs\n"
         "  eject             stop, and open the tray\n"
+        "  c2 [on|off|retry] C2 error pointers: what the drive reports\n"
         "  close             close the tray\n\n",
         (unsigned)CD_PLAYER_RESTART_SECONDS,
         (unsigned)CD_READ_MAX_SECTORS_PER_CMD,
         (unsigned)CD_RING_LOW_WATERMARK_PCT,
         (unsigned)CD_RING_HIGH_WATERMARK_PCT,
         (unsigned)bad_max);
+}
+
+/*
+ * `c2` -- what the drive said, what the setting is, and what has been seen.
+ *
+ * Worth its own command rather than just a line in `stats` because the
+ * capability is the thing that makes the numbers mean anything, and a reader
+ * who does not know that will otherwise read a zero as good news.
+ */
+/*
+ * Read accuracy, in units that mean something.
+ *
+ * Flagged bytes are not a useful headline -- four of them might be one ruined
+ * sample or four separate ones -- so the figure given is stereo frames, which
+ * is exactly one 16-bit sample per channel and converts straight to time.
+ * Sectors are quoted as seconds of audio for the same reason.
+ *
+ * The denominator is spelled out rather than reduced to a percentage: at
+ * these rates a percentage is all nines and tells nobody anything, whereas
+ * "3 samples in 9,261,000" is a fact a person can weigh.
+ */
+static void cmd_c2_accuracy(void) {
+    const uint64_t frames = (uint64_t)c2_stats.sectors_seen *
+                            (uint64_t)CD_FRAMES_PER_SECTOR;
+    if (frames == 0u) {
+        return;
+    }
+    const uint32_t secs = c2_stats.sectors_seen / CD_SECTORS_PER_SECOND;
+
+    printf("c2: %lu sectors checked = %lu:%02lu of audio, %llu samples\n",
+           (unsigned long)c2_stats.sectors_seen,
+           (unsigned long)(secs / 60u), (unsigned long)(secs % 60u),
+           (unsigned long long)frames);
+
+    if (c2_stats.frames_flagged == 0u) {
+        printf("c2: 0 samples concealed -- nothing the drive read was\n"
+               "c2: unrecoverable, so the audio is as the disc records it\n");
+        return;
+    }
+
+    /* Duration of affected audio. Tenths of a millisecond, because a handful
+     * of samples is well under a millisecond and rounding it to 0 ms would
+     * read as "nothing happened". */
+    const uint64_t tenths_ms =
+        (c2_stats.frames_flagged * 10000u) /
+        ((uint64_t)CD_FRAMES_PER_SECTOR * CD_SECTORS_PER_SECOND);
+    const uint64_t ppm = (c2_stats.frames_flagged * 1000000u) / frames;
+
+    printf("c2: %llu samples concealed = %llu.%llu ms of audio, %llu ppm\n",
+           (unsigned long long)c2_stats.frames_flagged,
+           (unsigned long long)(tenths_ms / 10u),
+           (unsigned long long)(tenths_ms % 10u),
+           (unsigned long long)ppm);
+}
+
+static void cmd_c2(void) {
+    if (!disc_present()) {
+        printf("c2: no drive\n");
+        return;
+    }
+    if (!disc_c2_probed()) {
+        printf("c2: the drive has not answered MODE SENSE page 2Ah yet\n");
+        return;
+    }
+
+    printf("c2: drive %s C2 error pointers\n",
+           disc_c2_supported() ? "reports" : "does NOT report");
+    printf("c2: setting is %s\n", c2_want ? "on" : "off");
+    printf("c2: %s\n", c2_active() ? "active -- 2646 bytes per sector"
+                                    : "not active -- 2352 bytes per sector");
+
+    if (!disc_c2_supported()) {
+        /* Spelled out because it is the whole trap: MMC has the drive return
+         * a zero-filled block, so a player that skipped this check would show
+         * a flawless error rate on a drive that measures nothing at all. */
+        printf("c2: this drive would return 294 zero bytes per sector, which\n"
+               "c2: is identical to a perfect read -- so no C2 figure from it\n"
+               "c2: could be believed, and none is reported.\n");
+        return;
+    }
+
+    if (c2_stats.sectors_seen == 0u) {
+        printf("c2: no sectors examined yet\n");
+        return;
+    }
+
+    cmd_c2_accuracy();
+    printf("c2: %lu sectors examined, %lu flagged (%lu severe)\n",
+           (unsigned long)c2_stats.sectors_seen,
+           (unsigned long)c2_stats.sectors_flagged,
+           (unsigned long)c2_stats.sectors_severe);
+    printf("c2: %llu bytes flagged in total\n",
+           (unsigned long long)c2_stats.bytes_flagged);
+    if (c2_stats.worst_run != 0u) {
+        printf("c2: worst run %lu consecutive bytes at LBA %lu\n",
+               (unsigned long)c2_stats.worst_run,
+               (unsigned long)c2_stats.worst_lba);
+    }
+    if (c2_stats.sectors_flagged == 0u) {
+        printf("c2: the drive corrected everything it read\n");
+    }
 }
 
 static void skip_spaces(const char **p) {
@@ -1520,19 +2084,8 @@ static void run_line(void) {
             } else {
                 (void)transport_play((uint8_t)t);
             }
-        } else if (state == ST_PAUSED) {
-            transport_resume();
-        } else if (state == ST_PLAYING || state == ST_PREROLL) {
-            printf("play: already playing\n");
-        } else if (!disc_has_toc()) {
-            printf("play: no TOC yet (is a disc loaded?)\n");
         } else {
-            uint8_t first = cd_player_first_audio(disc_toc());
-            if (first == CD_PLAYER_NO_TRACK) {
-                printf("play: no audio tracks on this disc\n");
-            } else {
-                (void)transport_play(first);
-            }
+            transport_play_or_resume();
         }
     } else if (word_is(&p, "pause")) {
         transport_pause();
@@ -1611,6 +2164,25 @@ static void run_line(void) {
         }
     } else if (word_is(&p, "screen")) {
         cmd_screen();
+    } else if (word_is(&p, "panel")) {
+        cmd_panel();
+    } else if (word_is(&p, "buttons")) {
+        cmd_buttons();
+    } else if (word_is(&p, "c2")) {
+        if (word_is(&p, "on")) {
+            c2_want = true;
+            printf("c2: on%s\n", disc_c2_supported()
+                                      ? ""
+                                      : " (but this drive does not report C2)");
+        } else if (word_is(&p, "off")) {
+            c2_want = false;
+            printf("c2: off\n");
+        } else if (word_is(&p, "retry")) {
+            disc_c2_retry();
+            printf("c2: will ask the drive again\n");
+        } else {
+            cmd_c2();
+        }
     } else if (word_is(&p, "cdtext")) {
         cmd_cdtext(word_is(&p, "raw"));
     } else if (word_is(&p, "eject")) {
@@ -1708,6 +2280,30 @@ int main(void) {
         printf("oled      : `screen` still prints the layout over UART\n");
     }
 
+    sh1122_init();
+    sh1122_fb_all_dirty(&screen);
+    printf("panel     : SH1122 256x64 on SPI%d at %lu Hz"
+           " (SCK GPIO%d, MOSI GPIO%d, CS GPIO%d, DC GPIO%d, RES GPIO%d)\n",
+           PICO_MEDIA_OLED_SPI, (unsigned long)sh1122_clock_hz(),
+           PICO_MEDIA_OLED_SCK_PIN, PICO_MEDIA_OLED_MOSI_PIN,
+           PICO_MEDIA_OLED_CS_PIN, PICO_MEDIA_OLED_DC_PIN,
+           PICO_MEDIA_OLED_RESET_PIN);
+    printf("panel     : write-only bus, so this is not a probe;"
+           " `panel` dumps the screen over UART\n");
+
+    controls_init();
+    printf("buttons   : 7 on GPIO%u..%u, active %s, %u ms debounce"
+           " (play, seek-, seek+, stop, pause, prev, next)\n",
+           (unsigned)PICO_MEDIA_BTN_BASE_PIN,
+           (unsigned)PICO_MEDIA_BTN_BASE_PIN + (unsigned)BTN_COUNT - 1u,
+           PICO_MEDIA_BTN_ACTIVE_LOW ? "low" : "high",
+           (unsigned)BTN_DEBOUNCE_MS);
+    if (controls_raw() != 0u) {
+        printf("buttons   : NOTE 0x%02x reads as pressed with nothing touched"
+               " -- check the wiring, or PICO_MEDIA_BTN_ACTIVE_LOW\n",
+               controls_raw());
+    }
+
     disc_init();
     printf("usb       : host started; waiting for a drive\n");
     printf("\nIf the DAC is silent, check its SCK pin is tied to GND"
@@ -1721,8 +2317,18 @@ int main(void) {
         /* Rendering is throttled inside ui_task(); the page push is not, so
          * a whole-screen change drains over the next four iterations rather
          * than blocking for 11.5 ms in one. */
-        ui_task(to_ms_since_boot(get_absolute_time()));
+        const uint32_t now_ms = to_ms_since_boot(get_absolute_time());
+        /* Every iteration, not throttled: the debouncer wants to see contact
+         * bounce, and the seek ramp wants every millisecond of holding. Both
+         * are a handful of integer operations on a GPIO read. */
+        controls_task(now_ms);
+        ui_task(now_ms);
+        panel_task(now_ms);
         ssd1306_task(&oled);
+        /* One band, about 2 ms, for the same reason the page push above is
+         * one page: a whole-screen change drains over the next eight
+         * iterations instead of blocking for 16.4 ms in one. */
+        sh1122_task(&screen);
         console_task();
     }
 }

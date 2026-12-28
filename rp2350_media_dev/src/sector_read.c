@@ -45,6 +45,7 @@
 #include "board_init.h"
 #include "cd_audio.h"
 #include "cd_cdb.h"
+#include "cd_c2.h"
 #include "cd_crc32.h"
 #include "cd_msf.h"
 #include "cd_read.h"
@@ -112,7 +113,21 @@ static const uint8_t silence[CD_SECTOR_BYTES] = {0};
 
 /* Buffer for `dump`, separate from the read path so a dump can be taken
  * without disturbing a measurement. */
-static uint8_t dump_buf[DUMP_MAX_SECTORS * CD_SECTOR_BYTES];
+/* Sized for the C2 stride, so `dump` can ask for error pointers too. */
+static uint8_t dump_buf[DUMP_MAX_SECTORS * CD_READ_SECTOR_STRIDE_C2];
+
+/*
+ * C2 on the dump path exists to settle one question the MMC document does not
+ * state outright: the order of the fields within a returned sector.
+ *
+ * Everything assumes 2352 bytes of audio followed by 294 bytes of C2. If that
+ * is backwards, the audio is sliced 294 bytes out of phase and the checksum
+ * will not come close. Since the C2 bytes are stripped before the CRC, a dump
+ * of the same range must produce an IDENTICAL crc32 with C2 on and off -- and
+ * that equality is the test. It also keeps tools/cdcmp.py working unchanged.
+ */
+static bool dump_c2 = false;
+static uint32_t dump_stride = CD_SECTOR_BYTES;
 static uint32_t dump_sectors;
 static uint32_t dump_lba;
 
@@ -227,7 +242,7 @@ static void submit_next_chunk(void) {
     }
 
     uint8_t cdb[16];
-    size_t cdb_len = cd_cdb_read_cd(cdb, lba_next, n);
+    size_t cdb_len = cd_cdb_read_cd(cdb, lba_next, n, false);
 
     if (!disc_submit(cdb, cdb_len, stage, n * CD_SECTOR_BYTES, chunk_done, NULL)) {
         return; /* slot busy or endpoint contention: retry next loop */
@@ -475,15 +490,53 @@ static void dump_done(bool ok, uint8_t csw_status, uint32_t residue, void *ctx) 
         return;
     }
 
-    uint32_t asked = dump_sectors * CD_SECTOR_BYTES;
+    uint32_t asked = dump_sectors * dump_stride;
     uint32_t got = (residue <= asked) ? (asked - residue) : 0u;
+    uint32_t whole = got / dump_stride;
+
+    if (dump_stride != (uint32_t)CD_SECTOR_BYTES) {
+        /* Report the pointers, then compact the audio down so everything
+         * below -- the CRC, the hex, cdcmp.py -- sees exactly what a non-C2
+         * dump produces. The copy runs forward and 2352 < 2646, so each
+         * destination is below its source and the regions cannot clobber. */
+        cd_c2_stats_t st;
+        cd_c2_stats_reset(&st, true);
+        for (uint32_t i = 0; i < whole; i++) {
+            (void)cd_c2_stats_add(&st, dump_buf + (size_t)i * dump_stride +
+                                           CD_SECTOR_BYTES,
+                                  dump_lba + i);
+        }
+        printf("dump: C2 %lu/%lu sectors flagged, %llu bytes",
+               (unsigned long)st.sectors_flagged,
+               (unsigned long)st.sectors_seen,
+               (unsigned long long)st.bytes_flagged);
+        if (st.worst_run != 0u) {
+            printf(", worst run %lu at LBA %lu",
+                   (unsigned long)st.worst_run, (unsigned long)st.worst_lba);
+        }
+        printf("\n");
+
+        for (uint32_t i = 1; i < whole; i++) {
+            memmove(dump_buf + (size_t)i * CD_SECTOR_BYTES,
+                    dump_buf + (size_t)i * dump_stride, CD_SECTOR_BYTES);
+        }
+        got = whole * (uint32_t)CD_SECTOR_BYTES;
+    }
+
     uint32_t crc = cd_crc32_update(0, dump_buf, got);
 
     /* Framing that tools/cdcmp.py parses. Hex rather than base64 so a dump
      * can also be read by eye when something is wrong. */
-    printf("DUMP-BEGIN lba=%lu sectors=%lu bytes=%lu crc32=%08lx\n",
+    /* `c2=` is unconditional, and in the framing rather than a line of its
+     * own, so that it travels with any captured dump. Without it a matching
+     * crc32 is ambiguous: identical checksums mean the C2 bytes were stripped
+     * correctly, OR that C2 was never requested and the same read happened
+     * twice. That ambiguity already wasted one hardware run. cdcmp.py's
+     * regex is unanchored, so the extra field does not disturb it. */
+    printf("DUMP-BEGIN lba=%lu sectors=%lu bytes=%lu crc32=%08lx c2=%s\n",
            (unsigned long)dump_lba, (unsigned long)(got / CD_SECTOR_BYTES),
-           (unsigned long)got, (unsigned long)crc);
+           (unsigned long)got, (unsigned long)crc,
+           (dump_stride != (uint32_t)CD_SECTOR_BYTES) ? "yes" : "no");
 
     for (uint32_t off = 0; off < got; off += 32) {
         uint32_t n = (got - off < 32) ? (got - off) : 32;
@@ -494,7 +547,8 @@ static void dump_done(bool ok, uint8_t csw_status, uint32_t residue, void *ctx) 
         printf("\n");
     }
 
-    printf("DUMP-END crc32=%08lx\n", (unsigned long)crc);
+    printf("DUMP-END crc32=%08lx c2=%s\n", (unsigned long)crc,
+           (dump_stride != (uint32_t)CD_SECTOR_BYTES) ? "yes" : "no");
 }
 
 static void cmd_dump(uint32_t lba, uint32_t sectors) {
@@ -507,15 +561,18 @@ static void cmd_dump(uint32_t lba, uint32_t sectors) {
         return;
     }
 
+    const bool want_c2 = dump_c2 && disc_c2_supported();
+    dump_stride = want_c2 ? CD_READ_SECTOR_STRIDE_C2 : (uint32_t)CD_SECTOR_BYTES;
+
     uint8_t cdb[16];
-    size_t len = cd_cdb_read_cd(cdb, lba, sectors);
+    size_t len = cd_cdb_read_cd(cdb, lba, sectors, want_c2);
 
     dump_lba = lba;
     dump_sectors = sectors;
-    memset(dump_buf, 0, sectors * CD_SECTOR_BYTES);
+    memset(dump_buf, 0, sectors * dump_stride);
 
     disc_set_polling(false);
-    if (!disc_submit(cdb, len, dump_buf, sectors * CD_SECTOR_BYTES, dump_done, NULL)) {
+    if (!disc_submit(cdb, len, dump_buf, sectors * dump_stride, dump_done, NULL)) {
         disc_set_polling(true);
         printf("dump: drive busy; try again\n");
         return;
@@ -547,6 +604,7 @@ static void cmd_help(void) {
         "  read <track> [n]  stream a track through the ring, draining; n caps it\n"
         "  fill <track>      read into the ring without draining, until full\n"
         "  dump <lba> [n]    hex-dump n sectors for tools/cdcmp.py (default %u)\n"
+        "  c2 [on|off]       ask for C2 error pointers on dump\n"
         "  stats             ring and disc state\n"
         "  stop              abort a read in progress\n\n",
         (unsigned)CD_READ_MAX_SECTORS_PER_CMD, (unsigned)DUMP_DEFAULT_SECTORS);
@@ -579,6 +637,14 @@ static bool next_u32(const char **p, uint32_t *out) {
 
 static bool word_is(const char **p, const char *word) {
     const char *s = *p;
+    /* Skip leading whitespace, as next_u32() does. Without this a second
+     * keyword on a line never matches: after "c2" the cursor sits on the
+     * space before "on", so `c2 on` silently reads as a bare `c2`. play.c
+     * hit the same bug when `cdtext raw` was added and fixed it there; this
+     * copy was left behind because nothing here took a keyword argument. */
+    while (*s == ' ' || *s == '\t') {
+        s++;
+    }
     size_t n = strlen(word);
     if (strncmp(s, word, n) != 0) {
         return false;
@@ -646,6 +712,22 @@ static void run_line(void) {
             (void)start_read((uint8_t)a, MODE_FILL, 0);
         } else {
             printf("usage: fill <track>\n");
+        }
+    } else if (word_is(&p, "c2")) {
+        if (word_is(&p, "on")) {
+            dump_c2 = true;
+            printf("c2: dump will ask for error pointers%s\n",
+                   disc_c2_supported() ? ""
+                                       : " (but this drive does not report C2)");
+        } else if (word_is(&p, "off")) {
+            dump_c2 = false;
+            printf("c2: dump will not ask for error pointers\n");
+        } else {
+            printf("c2: drive %s C2; dump asks for it: %s\n",
+                   disc_c2_probed()
+                       ? (disc_c2_supported() ? "reports" : "does NOT report")
+                       : "not asked yet,",
+                   dump_c2 ? "yes" : "no");
         }
     } else if (word_is(&p, "dump")) {
         if (next_u32(&p, &a)) {

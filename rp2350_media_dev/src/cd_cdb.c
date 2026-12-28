@@ -44,15 +44,31 @@ size_t cd_cdb_read_toc(uint8_t *cdb, uint8_t format, uint8_t start_track,
     return 10;
 }
 
-size_t cd_cdb_read_cd(uint8_t *cdb, uint32_t lba, uint32_t sector_count) {
+size_t cd_cdb_read_cd(uint8_t *cdb, uint32_t lba, uint32_t sector_count,
+                      bool want_c2) {
     memset(cdb, 0, 12);
     cdb[0] = CD_CMD_READ_CD;
     cdb[1] = 0x04;                   /* expected sector type = CD-DA (001b << 2) */
     put_be32(&cdb[2], lba);
     put_be24(&cdb[6], sector_count);
-    cdb[9] = 0x10;                   /* user data only: 2352 bytes per sector */
+    /* Byte 9, per MMC Table 34: bit 7 SYNC, bits 6-5 Header Codes, bit 4 User
+     * Data, bit 3 EDC & ECC, bits 2-1 Error field, bit 0 reserved. */
+    cdb[9] = 0x10;                   /* user data: 2352 bytes per sector */
+    if (want_c2) {
+        cdb[9] |= 0x02;              /* Error field 01b: + 294 bytes of C2 */
+    }
     cdb[10] = 0x00;                  /* no subchannel */
     return 12;
+}
+
+size_t cd_cdb_mode_sense10(uint8_t *cdb, uint8_t page, uint16_t alloc_len) {
+    memset(cdb, 0, 10);
+    cdb[0] = CD_CMD_MODE_SENSE_10;
+    /* PC (byte 2 bits 7-6) left at 00b: current values. */
+    cdb[2] = (uint8_t)(page & 0x3Fu);
+    cdb[7] = (uint8_t)(alloc_len >> 8);
+    cdb[8] = (uint8_t)(alloc_len & 0xFFu);
+    return 10;
 }
 
 size_t cd_cdb_set_cd_speed(uint8_t *cdb, uint16_t read_kbps, uint16_t write_kbps) {

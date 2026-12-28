@@ -44,3 +44,6 @@ openocd.log
 
 # CMake user presets are personal: they usually carry absolute paths.
 CMakeUserPresets.json
+
+# Local notes that must never reach the public repo
+private/

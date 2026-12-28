@@ -117,8 +117,14 @@ set(CD_PURE_SOURCES
     src/cd_read.c
     src/cd_tone.c
     src/cd_player.c
+    src/font5x7.c
     src/ssd1306_fb.c
     src/ui.c
+    src/sh1122_fb.c
+    src/panel.c
+    src/buttons.c
+    src/cd_seek.c
+    src/cd_c2.c
     src/cd_text.c
 )
 
@@ -274,6 +280,7 @@ add_executable(play
     src/disc.c
     src/msc_atapi.c
     src/ssd1306.c
+    src/sh1122.c
     src/board_init.c
     src/cd_ring.c
     src/i2s.c
@@ -290,6 +297,7 @@ target_link_libraries(play
     pico_multicore
     tinyusb_host
     hardware_i2c
+    hardware_spi
     hardware_pio
     hardware_dma
     hardware_psram

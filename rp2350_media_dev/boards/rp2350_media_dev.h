@@ -69,6 +69,56 @@ pico_board_cmake_set(PICO_PLATFORM, rp2350)
 #define PICO_MEDIA_I2S_LRCLK_PIN 11
 #endif
 
+// --- SH1122 256x64 greyscale OLED on SPI0, 4-wire ---
+// The product display. SCK and MOSI go to the SPI block; CS, RES and the
+// datasheet's A0 (labelled DC on every module) are driven by hand, because
+// hardware CS deasserts between bytes and the controller wants it held across
+// a whole command or data burst.
+//
+// GPIO16 is SPI0's RX pin and is deliberately NOT claimed: 4-wire SPI has no
+// reply path, so there is nothing to read back and the pin stays free.
+//
+// The serial clock ceiling is 4 MHz (SH1122 V0.0, tSCYC min 250 ns); see
+// src/sh1122.h for what that costs per frame.
+#ifndef PICO_MEDIA_OLED_SPI
+#define PICO_MEDIA_OLED_SPI 0
+#endif
+#ifndef PICO_MEDIA_OLED_CS_PIN
+#define PICO_MEDIA_OLED_CS_PIN 17
+#endif
+#ifndef PICO_MEDIA_OLED_SCK_PIN
+#define PICO_MEDIA_OLED_SCK_PIN 18
+#endif
+#ifndef PICO_MEDIA_OLED_MOSI_PIN
+#define PICO_MEDIA_OLED_MOSI_PIN 19
+#endif
+#ifndef PICO_MEDIA_OLED_RESET_PIN
+#define PICO_MEDIA_OLED_RESET_PIN 20
+#endif
+#ifndef PICO_MEDIA_OLED_DC_PIN
+#define PICO_MEDIA_OLED_DC_PIN 21
+#endif
+
+// --- Transport buttons, GPIO25..GPIO31 ---
+// Seven momentary buttons, contiguous from the base pin, in the order the
+// btn_id_t enum declares them: play, seek-rev, seek-fwd, stop, pause, prev,
+// next. The enum order IS the pin order, so the mapping lives in one place.
+//
+// ASSUMED WIRING: each button shorts its pin to GND, with the RP2350's
+// internal pull-up doing the rest -- no external parts. If they are instead
+// wired to 3V3 with external pull-downs, set PICO_MEDIA_BTN_ACTIVE_LOW to 0
+// and nothing else needs to change.
+//
+// On the RP2350B the ADC lives on GPIO40-47, so GPIO26-29 are ordinary
+// digital pins here. On an RP2350A they would not be -- worth knowing before
+// this moves to another package.
+#ifndef PICO_MEDIA_BTN_BASE_PIN
+#define PICO_MEDIA_BTN_BASE_PIN 25
+#endif
+#ifndef PICO_MEDIA_BTN_ACTIVE_LOW
+#define PICO_MEDIA_BTN_ACTIVE_LOW 1
+#endif
+
 // --- USB port mux (FSUSB42) ---
 // Low = USB-C device port J1, high = USB-A host port J2.
 // 5k1 pulldown, so the power-on default is the USB-C device port.
