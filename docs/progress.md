@@ -4607,3 +4607,111 @@ not invent errors and that the whole path runs, but not that it can report one
 -- and by the standard `cdcmp.py` set, a clean report means nothing until the
 thing has been shown able to fail. That needs a disc with real damage. The
 severity thresholds are guesses until then.
+
+---
+
+## A shared I2C bus, and a lifecycle for the devices on it
+
+The trigger was a question rather than a bug: making a second I2C device
+straightforward to add, with the WM8804 on a Digi+ Pro as the one in view. One
+device never needs an abstraction; two do, and the second one was about to
+arrive.
+
+### What was already there, and what it could not do
+
+`ssd1306.c` had most of the hard-won parts already. Every transfer bounded by
+a 5 ms timeout, because a header-wired panel can be absent and then there are
+no bus pull-ups at all. Both address strappings probed, because an unanswered
+open item asked whether the M1 footprint was populated as well as J9. A
+give-up after eight consecutive failures, because the point is to stop
+spending milliseconds per frame in the loop that feeds the DAC.
+
+Three things it could not do:
+
+1. **Share.** `ssd1306_init()` called `i2c_init()` itself, so with a second
+   device on I2C1 whichever initialised last reconfigured the controller, and
+   the baud lived in one driver's private `#define`.
+2. **Come back.** `present` only ever went true to false. A panel pulled off
+   and pushed back on stayed gone until reboot.
+3. **Check anything.** There was no read-back at all, so "configured once at
+   boot" was the strongest claim available.
+
+### The split
+
+`i2c_bus.c` owns the controller, the pins, the 400 kHz baud, the timeout, an
+address scan and bus recovery. `i2c_dev.c` owns the policy and is **pure** --
+no SDK headers, no transfers, just three caller-supplied callbacks sequenced
+and counted. That line is where it has to be: the policy is the part worth
+testing and the bus is the part that cannot be tested on a host.
+
+The device-specific part is three callbacks:
+
+```c
+i2c_dev_op_fn probe;      /* required: does the address acknowledge */
+i2c_dev_op_fn configure;  /* required: apply the whole register set */
+i2c_dev_op_fn verify;     /* optional: read back; NULL = cannot be read */
+```
+
+`verify` being optional is the honest part. The SSD1306 is effectively
+write-only -- its probe sends 0xE3 purely to collect an address ACK -- so for
+it the strongest available statement is "still answering", which is **not**
+"still configured". `i2c_dev_verifiable()` exists so a status line can tell
+those apart instead of implying the stronger one.
+
+### The asymmetry in the state machine
+
+A device that stops answering returns to `ABSENT` and is re-probed on an
+interval, so it can come back. A device that answers but will not take its
+configuration goes to `FAILED` and stays there, generating no further bus
+traffic however long it runs. The reason is that re-probing would find it
+again immediately and retry forever, and a device in that state is a wiring
+or a register-map fault -- neither of which is fixed by waiting.
+
+`i2c_dev_report(ok, now_ms)` lets a driver's own hot path feed the same
+counters the periodic check uses. That is the whole point of the module: a
+driver keeping a parallel failure count will eventually disagree with this
+one, and the two figures printed side by side in the same status line look
+exactly like a bug in the bus.
+
+### A bug the wrap test found, in the module rather than the test
+
+`i2c_dev_init()` originally set `next_due_ms = 0` as a "due immediately"
+sentinel. Due-ness is a wrap-safe signed comparison -- `(int32_t)(now - when)
+>= 0`, the same trick `buttons.c` uses -- and against a sentinel of 0 that
+reads as **not yet due** for any `now` above 0x80000000. A device attached
+more than 24.8 days after boot would never have been probed at all.
+
+The test that caught it starts the clock at 0xFFFFF000 and expects the first
+`task()` to find the device. It failed, correctly. The fix is a `scheduled`
+flag: an unscheduled device is always due, and no sentinel value has to stand
+in for that. All timestamp writes now go through one `schedule()` helper, so
+there is exactly one assignment to `next_due_ms` in the file.
+
+### Verification
+
+- `test_i2c_dev.c`, **202 checks**: finding and configuring; an absent device
+  retried rather than abandoned; configuration that keeps failing giving up
+  and then staying silent; drift reconfigured in place; a device that vanishes
+  declared lost and then found again; a write-only device falling back to the
+  address ACK and never claiming `verified_ever`; reported transfers feeding
+  the same counters, including 50 alternating failures and successes never
+  accumulating to a loss; the 32-bit wrap; descriptor defaults; and null
+  arguments refused.
+- The SSD1306 migrated onto both modules as the first customer, with its
+  public API unchanged -- `play.c` needed no edits for it. Its address search
+  moved into the policy's `probe` callback, which is what makes reattachment
+  work and keeps the "which addresses answered" report truthful rather than
+  frozen at boot.
+- New console command `i2c [scan|recover]`. The scan is worth having for its
+  own sake: it is the difference between "the datasheet says 0x3B" and
+  knowing, and the WM8804's address on that board is not documented by
+  HiFiBerry while 0x3C is already taken.
+- Firmware builds with zero warnings, `play.uf2` 180,736 bytes. All 19 host
+  suites pass.
+
+### Still outstanding
+
+None of the I2C work has been on hardware. The scan, the recovery clocking
+and the reattachment path are all untested against a real bus -- and bus
+recovery in particular is the kind of code that is easy to write and hard to
+know is right without deliberately wedging SDA low to watch it work.

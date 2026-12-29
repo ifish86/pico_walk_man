@@ -2,27 +2,32 @@
 
 #include <stdio.h>
 
-#include "hardware/gpio.h"
-#include "hardware/i2c.h"
 #include "pico/stdlib.h"
 
-#define I2C_PORT PICO_DEFAULT_I2C_INSTANCE()
-#define I2C_BAUD 400000u
-
-/* A page is 128 bytes plus the 0x40 control byte: 129 * 9 bits / 400 kHz =
- * 2.9 ms. Two of these a second is the steady-state cost of the display. */
-#define XFER_TIMEOUT_US 5000
+#include "i2c_bus.h"
+#include "i2c_dev.h"
 
 /* After this many consecutive failures the panel is considered gone. Small,
  * because the point is to stop wasting time in the loop that feeds the DAC,
- * and a panel that is really there does not fail transfers. */
+ * and a panel that is really there does not fail transfers.
+ *
+ * The bus, the timeout and the baud now live in i2c_bus.h, and the policy --
+ * including the way back from "gone", which this file never had -- in
+ * i2c_dev.h. What is left here is the SSD1306 itself. */
 #define MAX_CONSECUTIVE_ERRORS 8
+
+/* How often to look for a panel that is not answering. Slower than the
+ * default: a display appearing mid-playback is a Dupont lead being pushed
+ * back on, not something to poll hard for. */
+#define PROBE_INTERVAL_MS 2000u
 
 static uint8_t addr;
 static unsigned probed_mask;
-static uint32_t errors;
-static uint32_t consecutive;
-static bool present;
+
+static i2c_dev_t      dev;
+static i2c_dev_desc_t desc;
+
+static uint32_t now_ms(void) { return to_ms_since_boot(get_absolute_time()); }
 
 /*
  * Panel configuration. Every value is from the SSD1306 datasheet; two of them
@@ -68,22 +73,19 @@ static const uint8_t init_cmds[] = {
 /* Every I2C call in this file goes through here, so there is one place that
  * applies the timeout and one place that decides the panel has gone. */
 static bool xfer(const uint8_t *buf, size_t n) {
-    if (!present) {
+    if (addr == 0) {
         return false;
     }
-    int r = i2c_write_timeout_us(I2C_PORT, addr, buf, n, false, XFER_TIMEOUT_US);
-    if (r == (int)n) {
-        consecutive = 0;
-        return true;
-    }
-    errors++;
-    if (++consecutive >= MAX_CONSECUTIVE_ERRORS) {
-        present = false;
-        printf("oled: %lu consecutive I2C failures at 0x%02x, giving up"
+    const bool ok = i2c_bus_write(addr, buf, n);
+    /* Report even during configure(), when the device is not READY yet: the
+     * counters are the same ones the console prints, and a configuration that
+     * failed on its third command is worth seeing. */
+    if (i2c_dev_report(&dev, ok, now_ms()) == I2C_DEV_EV_LOST) {
+        printf("oled: %u consecutive I2C failures at 0x%02x, giving up"
                " (playback is unaffected)\n",
-               (unsigned long)consecutive, addr);
+               (unsigned)MAX_CONSECUTIVE_ERRORS, addr);
     }
-    return false;
+    return ok;
 }
 
 /* Control byte 0x00: Co=0, D/C=0, so every byte after it is a command. */
@@ -126,26 +128,22 @@ static bool clear_panel(void) {
 static bool probe(uint8_t a) {
     /* 0xE3 is a read of the display's status byte; any single byte would do,
      * since all we want is the address ACK. A NAK or a timeout both mean
-     * "nothing there", which is why the timeout variant is used even here. */
+     * "nothing there", which is why every bus call here has a timeout. */
     uint8_t nop = 0xE3;
-    return i2c_write_timeout_us(I2C_PORT, a, &nop, 1, false, XFER_TIMEOUT_US) == 1;
+    return i2c_bus_write(a, &nop, 1);
 }
 
-bool ssd1306_init(void) {
-    addr = 0;
+/*
+ * The policy's probe: try both strappings and latch whichever answers.
+ *
+ * Doing the address search here rather than once in ssd1306_init() is what
+ * makes reattachment work -- a panel plugged back in on the other address is
+ * still found, and the console's "which addresses answered" report stays
+ * truthful rather than frozen at boot.
+ */
+static bool dev_probe(void *ctx) {
+    (void)ctx;
     probed_mask = 0;
-    errors = 0;
-    consecutive = 0;
-    present = false;
-
-    i2c_init(I2C_PORT, I2C_BAUD);
-    gpio_set_function(PICO_DEFAULT_I2C_SDA_PIN, GPIO_FUNC_I2C);
-    gpio_set_function(PICO_DEFAULT_I2C_SCL_PIN, GPIO_FUNC_I2C);
-    /* The module carries the pull-ups. These are a fallback so that a probe
-     * with nothing fitted NAKs cleanly instead of reading a floating bus. */
-    gpio_pull_up(PICO_DEFAULT_I2C_SDA_PIN);
-    gpio_pull_up(PICO_DEFAULT_I2C_SCL_PIN);
-
     if (probe(SSD1306_ADDR_PRIMARY)) {
         probed_mask |= 1u;
     }
@@ -153,29 +151,55 @@ bool ssd1306_init(void) {
         probed_mask |= 2u;
     }
     if (probed_mask == 0) {
+        addr = 0;
         return false;
     }
-
     /* Prefer 0x3C, the default strapping. */
     addr = (probed_mask & 1u) ? SSD1306_ADDR_PRIMARY : SSD1306_ADDR_SECONDARY;
-    present = true;
-
-    uint8_t on = SSD1306_CMD_DISPLAY_ON;
-    if (!send_cmds(init_cmds, sizeof(init_cmds)) || !clear_panel() ||
-        !send_cmds(&on, 1)) {
-        /* An address answered but the panel did not take its configuration.
-         * Clearing `present` keeps ssd1306_present() consistent with this
-         * return value, and stops ssd1306_task() retrying every iteration. */
-        present = false;
-        return false;
-    }
+    desc.addr = addr;
     return true;
 }
 
-uint8_t ssd1306_address(void) { return present ? addr : 0; }
+/* The policy's configure: the whole register set, a blanked RAM, then on. */
+static bool dev_configure(void *ctx) {
+    (void)ctx;
+    uint8_t on = SSD1306_CMD_DISPLAY_ON;
+    return send_cmds(init_cmds, sizeof(init_cmds)) && clear_panel() &&
+           send_cmds(&on, 1);
+}
+
+bool ssd1306_init(void) {
+    addr = 0;
+    probed_mask = 0;
+
+    i2c_bus_init();
+
+    desc.name = "oled";
+    desc.addr = 0; /* latched by dev_probe once an address answers */
+    desc.probe = dev_probe;
+    desc.configure = dev_configure;
+    /* No verify: the SSD1306 has nothing worth reading back, so the strongest
+     * honest check is that the address still acknowledges. i2c_dev_verifiable()
+     * reports that distinction rather than implying the stronger one. */
+    desc.verify = NULL;
+    desc.probe_interval_ms = PROBE_INTERVAL_MS;
+    desc.verify_interval_ms = PROBE_INTERVAL_MS;
+    desc.max_consecutive_errors = MAX_CONSECUTIVE_ERRORS;
+    desc.max_configure_attempts = 2;
+    desc.required = false; /* the display is optional, and that is a feature */
+    if (!i2c_dev_init(&dev, &desc)) {
+        return false;
+    }
+
+    /* One immediate attempt, so the boot banner can report what was found. */
+    (void)i2c_dev_task(&dev, now_ms());
+    return i2c_dev_ready(&dev);
+}
+
+uint8_t ssd1306_address(void) { return i2c_dev_ready(&dev) ? addr : 0; }
 unsigned ssd1306_probed(void) { return probed_mask; }
-uint32_t ssd1306_errors(void) { return errors; }
-bool ssd1306_present(void) { return present; }
+uint32_t ssd1306_errors(void) { return dev.errors; }
+bool ssd1306_present(void) { return i2c_dev_ready(&dev); }
 
 /* --- output ------------------------------------------------------------- */
 
@@ -203,7 +227,14 @@ static bool send_page(ssd1306_fb_t *fb, unsigned page) {
 }
 
 bool ssd1306_task(ssd1306_fb_t *fb) {
-    if (!present) {
+    /* Interval-gated, so this is nearly free on the hot path. It is also the
+     * only thing that gets a panel back after it was given up on -- which the
+     * previous one-way `present` flag could not do at all. */
+    if (i2c_dev_task(&dev, now_ms()) == I2C_DEV_EV_FOUND) {
+        printf("oled: back at 0x%02x\n", addr);
+        ssd1306_fb_all_dirty(fb);
+    }
+    if (!i2c_dev_ready(&dev)) {
         return false;
     }
     int page = ssd1306_fb_next_dirty(fb);

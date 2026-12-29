@@ -126,6 +126,7 @@ set(CD_PURE_SOURCES
     src/cd_seek.c
     src/cd_c2.c
     src/cd_text.c
+    src/i2c_dev.c
 )
 
 # ---- M0: PSRAM fill / verify / throughput -------------------------------
@@ -280,6 +281,7 @@ add_executable(play
     src/disc.c
     src/msc_atapi.c
     src/ssd1306.c
+    src/i2c_bus.c
     src/sh1122.c
     src/board_init.c
     src/cd_ring.c

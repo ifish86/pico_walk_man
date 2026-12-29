@@ -7,9 +7,10 @@ PURE := ../src/cd_ring_math.c ../src/cd_audio.c ../src/cd_msf.c \
         ../src/cd_cdb.c ../src/cd_toc.c ../src/cd_sense.c ../src/cd_crc32.c ../src/cd_read.c \
         ../src/cd_tone.c ../src/cd_player.c \
         ../src/font5x7.c ../src/ssd1306_fb.c ../src/ui.c ../src/cd_text.c \
-        ../src/sh1122_fb.c ../src/panel.c ../src/buttons.c ../src/cd_seek.c ../src/cd_c2.c
+        ../src/sh1122_fb.c ../src/panel.c ../src/buttons.c ../src/cd_seek.c ../src/cd_c2.c \
+        ../src/i2c_dev.c
 TESTS := test_cd_ring_math test_cd_audio test_cd_msf test_cd_cdb test_cd_toc test_cd_sense test_cd_crc32 test_cd_read \
-         test_cd_tone test_cd_player test_ssd1306_fb test_ui test_cd_text test_panel test_buttons test_cd_seek test_cd_c2
+         test_cd_tone test_cd_player test_ssd1306_fb test_ui test_cd_text test_panel test_buttons test_cd_seek test_cd_c2 test_i2c_dev
 
 .PHONY: all run clean
 all: run

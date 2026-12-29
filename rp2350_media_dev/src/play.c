@@ -68,6 +68,7 @@
 #include "board_init.h"
 #include "cd_audio.h"
 #include "cd_c2.h"
+#include "i2c_bus.h"
 #include "cd_cdb.h"
 #include "cd_msf.h"
 #include "cd_player.h"
@@ -1917,6 +1918,7 @@ static void cmd_help(void) {
         "  cdtext [raw]      show CD-Text; `raw` also lists the packs\n"
         "  eject             stop, and open the tray\n"
         "  c2 [on|off|retry] C2 error pointers: what the drive reports\n"
+        "  i2c [scan|recover] the I2C bus: state, who answers, unwedge it\n"
         "  close             close the tray\n\n",
         (unsigned)CD_PLAYER_RESTART_SECONDS,
         (unsigned)CD_READ_MAX_SECTORS_PER_CMD,
@@ -2044,6 +2046,44 @@ static bool next_u32(const char **p, uint32_t *out) {
     }
     *out = v;
     return true;
+}
+
+/* --- the I2C bus ---------------------------------------------------- */
+
+static void cmd_i2c_scan(void) {
+    uint8_t found[16];
+    const unsigned n = i2c_bus_scan(found, (unsigned)(sizeof(found)));
+    if (n == 0) {
+        printf("i2c: nothing answered between 0x%02x and 0x%02x\n",
+               I2C_BUS_SCAN_FIRST, I2C_BUS_SCAN_LAST);
+        printf("i2c: with no module fitted there are no pull-ups either, so"
+               " this is also what a disconnected bus looks like\n");
+        return;
+    }
+    printf("i2c: %u device%s answered:", n, n == 1 ? "" : "s");
+    for (unsigned i = 0; i < n && i < sizeof(found); i++) {
+        printf(" 0x%02x", found[i]);
+    }
+    if (n > sizeof(found)) {
+        printf(" ... (%u more not listed)", (unsigned)(n - sizeof(found)));
+    }
+    printf("\n");
+}
+
+static void cmd_i2c(void) {
+    printf("i2c: bus %d, SDA GPIO%d, SCL GPIO%d, %lu kHz, %s\n",
+           PICO_DEFAULT_I2C, PICO_DEFAULT_I2C_SDA_PIN,
+           PICO_DEFAULT_I2C_SCL_PIN,
+           (unsigned long)(I2C_BUS_BAUD_HZ / 1000u),
+           i2c_bus_ready() ? "up" : "NOT INITIALISED");
+    printf("i2c: %lu transfers, %lu errors\n",
+           (unsigned long)i2c_bus_transfers(), (unsigned long)i2c_bus_errors());
+    if (ssd1306_present()) {
+        printf("i2c: oled ready at 0x%02x, %lu errors\n",
+               ssd1306_address(), (unsigned long)ssd1306_errors());
+    } else {
+        printf("i2c: oled absent (probed mask 0x%x)\n", ssd1306_probed());
+    }
 }
 
 static bool word_is(const char **p, const char *word) {
@@ -2182,6 +2222,17 @@ static void run_line(void) {
             printf("c2: will ask the drive again\n");
         } else {
             cmd_c2();
+        }
+    } else if (word_is(&p, "i2c")) {
+        if (word_is(&p, "scan")) {
+            cmd_i2c_scan();
+        } else if (word_is(&p, "recover")) {
+            /* Nine clocks and a STOP, for a device holding SDA low. Says
+             * what it found rather than claiming success. */
+            printf("i2c: bus %s after clocking it free\n",
+                   i2c_bus_recover() ? "released" : "STILL HELD LOW");
+        } else {
+            cmd_i2c();
         }
     } else if (word_is(&p, "cdtext")) {
         cmd_cdtext(word_is(&p, "raw"));
